@@ -1,5 +1,6 @@
 import sys
 import os
+from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication
 from core.config import logger, load_app_config
 from utils.win_api import (
@@ -7,7 +8,7 @@ from utils.win_api import (
     elevate_privileges,
     release_single_instance_mutex,
 )
-from core.tts_engine import cleanup_tts_processes
+from core.tts_engine import cleanup_tts_processes, cleanup_stale_tts_temp_files
 from core.ocr_engine import warmup_ocr_background
 from ui.main_window import FloatingWindow
 
@@ -25,12 +26,11 @@ def main():
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
 
-    # 提前在后台静默预加载OCR引擎 (提升截图秒开体验)
-    warmup_ocr_background()
-
-    # 实例化并显示主窗口
+    # 实例化并初始化主窗口（托盘与热键优先瞬时就绪，随后异步预热 OCR 与清理历史残留音频）
     try:
         window = FloatingWindow()
+        QTimer.singleShot(150, warmup_ocr_background)
+        QTimer.singleShot(500, cleanup_stale_tts_temp_files)
         app.aboutToQuit.connect(window.shutdown)
         app.aboutToQuit.connect(cleanup_tts_processes)
         app.aboutToQuit.connect(release_single_instance_mutex)

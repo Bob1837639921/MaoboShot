@@ -1,5 +1,6 @@
 import re
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from PySide6.QtCore import QObject, QTimer, Signal, Slot
 from core.config import logger
 from core.translator import (
@@ -7,6 +8,9 @@ from core.translator import (
     google_translate_candidates,
     google_translate_text,
 )
+
+_DARK_THEMES = {"dark", "graphite", "signal"}
+_SELECTION_LOOKUP_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="sel-hl")
 
 # 仅在提取“长句降级单字”时过滤高频结构虚字；若主译文本身就是单字（如 and -> “和”），则允许正常匹配
 _NOISE_SINGLE_CHARS = {"的", "地", "得", "了", "着", "过", "a", "A", "I"}
@@ -308,11 +312,11 @@ class SelectionTranslationHelper(QObject):
             self._apply_translation_result(generation, selected_text, cached)
             return
 
-        threading.Thread(
-            target=self._translate_selection,
-            args=(generation, selected_text),
-            daemon=True,
-        ).start()
+        _SELECTION_LOOKUP_EXECUTOR.submit(
+            self._translate_selection,
+            generation,
+            selected_text,
+        )
 
     def reset_results(self):
         if hasattr(self.window, '_base_ai_html') and self.window._base_ai_html:
@@ -322,18 +326,33 @@ class SelectionTranslationHelper(QObject):
 
     def _translate_selection(self, generation, selected_text):
         try:
+            if generation != self._selection_generation:
+                return
             _, target = choose_google_translation_args(selected_text)
-            candidates = list(google_translate_candidates(selected_text, target))
 
             en_tokens = [
                 tok for tok in re.findall(r"[A-Za-z]{3,}", selected_text)
                 if tok.lower() not in {"the", "and", "for", "with", "from", "into", "that", "this"}
             ]
+            # 对 2~5 个英文词组成的短语，并发请求整句候选与核心单词候选，将原本串行的 N 次网络往返压缩为 1 次并发往返
             if 2 <= len(en_tokens) <= 5 and target == "zh-CN":
-                for tok in en_tokens:
-                    for sub_cand in google_translate_candidates(tok, target)[:3]:
-                        if sub_cand not in candidates:
-                            candidates.append(sub_cand)
+                unique_tokens = list(dict.fromkeys(en_tokens))
+                with ThreadPoolExecutor(max_workers=min(4, 1 + len(unique_tokens))) as pool:
+                    phrase_future = pool.submit(google_translate_candidates, selected_text, target)
+                    token_futures = [
+                        pool.submit(google_translate_candidates, tok, target)
+                        for tok in unique_tokens
+                    ]
+                    candidates = list(phrase_future.result())
+                    for fut in token_futures:
+                        for sub_cand in fut.result()[:3]:
+                            if sub_cand not in candidates:
+                                candidates.append(sub_cand)
+            else:
+                candidates = list(google_translate_candidates(selected_text, target))
+
+            if generation != self._selection_generation:
+                return
 
             if not candidates:
                 translated = google_translate_text(selected_text, target)
@@ -348,8 +367,9 @@ class SelectionTranslationHelper(QObject):
             logger.error(f"选择高亮翻译出错: {e}")
 
     def _span_style(self) -> str:
-        bg_color = "rgba(255, 215, 0, 0.4)" if self.window.theme == "dark" else "rgba(26, 115, 232, 0.2)"
-        text_color = "#ffffff" if self.window.theme == "dark" else "#1a73e8"
+        is_dark = getattr(self.window, "theme", "dark") in _DARK_THEMES
+        bg_color = "rgba(250, 204, 21, 0.36)" if is_dark else "rgba(37, 99, 235, 0.18)"
+        text_color = "#ffffff" if is_dark else "#1d4ed8"
         return (
             f"background-color: {bg_color}; color: {text_color}; "
             "font-weight: bold; border-radius: 3px; padding: 1px 3px;"

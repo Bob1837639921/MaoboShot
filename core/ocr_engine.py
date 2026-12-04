@@ -1,21 +1,17 @@
+import importlib.util
 import threading
-import logging
 from core.config import logger
 
-HAS_OCR = False
+HAS_OCR = importlib.util.find_spec("rapidocr_onnxruntime") is not None
 _ocr_instance = None
 _ocr_lock = threading.Lock()
 
-try:
-    from PIL import Image
-    from rapidocr_onnxruntime import RapidOCR
-    HAS_OCR = True
-except ImportError:
+if not HAS_OCR:
     logger.warning("OCR 库未安装，截图功能不可用。")
 
 def init_ocr_engine():
-    """预加载/预热 OCR 引擎 (避免首次截图时卡顿)"""
-    global _ocr_instance
+    """预加载/预热 OCR 引擎 (后台线程导入重型依赖并执行一次极小图推理预热 ONNX 算子)"""
+    global _ocr_instance, HAS_OCR
     if not HAS_OCR:
         return None
 
@@ -23,12 +19,23 @@ def init_ocr_engine():
         if _ocr_instance is None:
             logger.info("Initializing OCR Engine (Warm-up)...")
             try:
-                _ocr_instance = RapidOCR(
+                import numpy as np
+                from rapidocr_onnxruntime import RapidOCR
+
+                engine = RapidOCR(
                     det_limit_side_len=2048,
                     det_box_thresh=0.3,
                     det_unclip_ratio=1.6
                 )
-                logger.info("OCR Engine initialized successfully with optimized parameters.")
+                # 执行一次极小空白图预推理，触发 ONNX Runtime 内存分配与图优化，消除首次截图卡顿
+                dummy = np.full((32, 32, 3), 255, dtype=np.uint8)
+                engine(dummy)
+                _ocr_instance = engine
+                logger.info("OCR Engine initialized and warmed up successfully.")
+            except ImportError:
+                HAS_OCR = False
+                logger.warning("OCR 库导入失败，截图功能不可用。")
+                _ocr_instance = None
             except Exception as e:
                 logger.error(f"Failed to initialize OCR: {e}", exc_info=True)
                 _ocr_instance = None

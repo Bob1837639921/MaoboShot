@@ -8,16 +8,14 @@ import re
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QTextEdit, QPushButton,
                                QFrame, QSystemTrayIcon, QMenu, QStyle, QApplication, QGraphicsDropShadowEffect)
 from PySide6.QtCore import Qt, Signal, Slot, QTimer, QThread, QPropertyAnimation, QEasingCurve, QEvent
-from PySide6.QtGui import QCursor, QAction, QIcon, QColor
-from ui.settings_window import SettingsWindow
+from PySide6.QtGui import QCursor, QAction, QIcon, QColor, QGuiApplication
 from ui.ui_main_window import Ui_FloatingWindow, apply_window_theme
 from ui.desktop_pet import DesktopPetWindow
 
 from core.config import ICON_PATH, logger, load_app_config
 from core.tts_engine import play_voice_worker, stop_tts_playback
-from core.translator import TranslatorWorker
+from core.translator import TranslatorWorker, phonetic_symbol
 from ui.snipping_widget import SnippingWidget
-from ui.screenshot_translation import ScreenshotTranslationDialog
 from core.ocr_engine import HAS_OCR
 from utils.win_api import (WM_HOTKEY, WM_CLIPBOARDUPDATE, HOTKEY_ID_SHOW, HOTKEY_ID_SNIP,
                            force_focus_window, parse_hotkey_string)
@@ -45,6 +43,11 @@ class FloatingWindow(QWidget, Ui_FloatingWindow):
         self._pet_bubble_for_current_translation = False
         self._screenshot_preview = None
 
+        self._layout_settle_timer = QTimer(self)
+        self._layout_settle_timer.setSingleShot(True)
+        self._layout_settle_timer.setInterval(18)
+        self._layout_settle_timer.timeout.connect(self._settle_window_layout)
+
         self.setup_tray()
         self.tts_status_signal.connect(self.update_play_btn_status)
 
@@ -70,12 +73,22 @@ class FloatingWindow(QWidget, Ui_FloatingWindow):
 
     def eventFilter(self, obj, event):
         if obj == self.input_edit and event.type() == QEvent.Type.KeyPress:
+            if event.key() == Qt.Key.Key_Escape:
+                self.hide()
+                return True
             if event.key() == Qt.Key.Key_Return or event.key() == Qt.Key.Key_Enter:
                 # 检查是否同时按下了 Shift (如果有 Shift 则是换行，不触发翻译)
                 if not (event.modifiers() & Qt.KeyboardModifier.ShiftModifier):
                     self.on_translate_clicked()
                     return True # 拦截事件，防止输入换行符
         return super().eventFilter(obj, event)
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Escape:
+            self.hide()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def on_translate_clicked(self):
         text = self.input_edit.toPlainText().strip()
@@ -246,6 +259,7 @@ class FloatingWindow(QWidget, Ui_FloatingWindow):
         self.tray_icon = ManboShotTrayIcon(self)
 
     def show_settings(self):
+        from ui.settings_window import SettingsWindow
         dialog = SettingsWindow(self)
         if dialog.exec():
             # 保存并重启 worker 的客户端
@@ -255,60 +269,55 @@ class FloatingWindow(QWidget, Ui_FloatingWindow):
             self.apply_theme()
             self.pet.reload_settings()
 
-    def handle_ocr_started(self):
+    def _ensure_screenshot_preview(self):
+        if self._screenshot_preview is None:
+            from ui.screenshot_translation import ScreenshotTranslationDialog
+            self._screenshot_preview = ScreenshotTranslationDialog()
+            self._screenshot_preview.full_translation_requested.connect(self._open_full_screenshot_translation)
+            self._screenshot_preview.retry_snipping_requested.connect(self.start_snipping)
+        return self._screenshot_preview
+
+    @Slot(int, object)
+    def handle_ocr_started(self, capture_id, image):
         if hasattr(self, "pet"):
             self.pet.set_state("ocr")
-        self.input_edit.hide()
-        self.mode_label.hide()
-        self.translate_btn.hide()
-        self.main_scroll.hide()
-        self.play_btn.hide()
-        self.ocr_status_title.setText("正在识别截图")
-        self.ocr_status_desc.setText("正在提取文字并恢复排版")
-        self.ocr_status_dot.setStyleSheet(
-            f"color: {self.html_vars.get('primary', '#2563EB')}; font-size: 9px;"
-        )
-        self.ocr_retry_btn.hide()
-        self.ocr_progress.show()
-        self.ocr_panel.show()
-        self.status_label.setText("识别中")
-
-        self.setFixedWidth(380)
-        self.adjustSize()
-        self.handle_show_window()
+        # 直接打开截图原位翻译结果窗并在其中展示识别/翻译 Loading，不再单独弹出主窗口的“正在识别截图”卡片
+        self.hide()
+        preview = self._ensure_screenshot_preview()
+        preview.begin_capture(capture_id, image)
 
     @Slot(int, str, object, object)
     def handle_ocr_result(self, capture_id, text, image, regions):
         if capture_id != self.snipper.capture_id:
             return
         logger.info("截图 OCR 完成")
+
+        # 若用户在 OCR 识别期间已手动关闭了预览窗，则静默结束，不再重新弹窗打扰
+        if self._screenshot_preview is not None and not self._screenshot_preview.isVisible():
+            if hasattr(self, "pet"):
+                self.pet.set_state("idle")
+            return
+
         if not text or not text.strip():
             if hasattr(self, "pet"):
                 self.pet.set_state("error")
-            self.ocr_status_title.setText("未识别到文字")
-            self.ocr_status_desc.setText("请调整选区，确保文字清晰后重试")
-            self.ocr_status_dot.setStyleSheet(
-                f"color: {self.html_vars.get('danger', '#DC2626')}; font-size: 9px;"
-            )
-            self.ocr_progress.hide()
-            self.ocr_retry_btn.show()
-            self.ocr_panel.show()
-            self.status_label.setText("需要重试")
-            self.adjustSize()
+            if self._screenshot_preview is not None:
+                self._screenshot_preview.show_ocr_empty(capture_id)
             return
 
         if image is None or not regions:
+            if self._screenshot_preview is not None:
+                self._screenshot_preview.close()
             self._open_full_screenshot_translation(text)
             return
 
-        self.hide_results()
+        self.input_edit.blockSignals(True)
         self.input_edit.setPlainText(text)
-        self.pet.set_state("idle")
-        self.hide()
-        if self._screenshot_preview is None:
-            self._screenshot_preview = ScreenshotTranslationDialog()
-            self._screenshot_preview.full_translation_requested.connect(self._open_full_screenshot_translation)
-        self._screenshot_preview.show_capture(image, regions, text)
+        self.input_edit.blockSignals(False)
+        if hasattr(self, "pet"):
+            self.pet.set_state("idle")
+        preview = self._ensure_screenshot_preview()
+        preview.start_region_translation(capture_id, regions, text)
 
     @Slot(str)
     def _open_full_screenshot_translation(self, text):
@@ -485,19 +494,16 @@ class FloatingWindow(QWidget, Ui_FloatingWindow):
         
         # 智能动态音标：如果输入的是中文，没有生成音标，但翻译结果是简短的英文，提取英文的音标
         if not phonetic:
-            try:
-                import eng_to_ipa as ipa
-                eng_result = doubao if (doubao and not doubao_loading) else google
-                # 如果有结果，且结果比较短，且没有中文字符，就试着转音标
-                if eng_result and len(eng_result) < 30 and not re.search(r'[\u4e00-\u9fff]', eng_result):
-                    # 🛡️ 核心优化：去除首尾的常见标点符号以大幅提高 eng_to_ipa 转换成功率 (例如将 "Hello!" 转换为 "Hello" 再查音标)
-                    clean_eng = re.sub(r'[.,\/#!$%\^&\*;:{}=\-_`~()?]+$', '', eng_result.strip())
-                    clean_eng = re.sub(r'^[.,\/#!$%\^&\*;:{}=\-_`~()?]+', '', clean_eng)
-                    ph = ipa.convert(clean_eng.lower().strip())
-                    if "*" not in ph and ph:
-                        phonetic = f"/{ph}/"
-            except Exception:
-                pass
+            google_raw_for_ipa = (results.get("google", "") or "").strip()
+            raw_eng = (
+                re.sub(r'\*\*(.*?)\*\*', r'\1', doubao_raw).strip()
+                if (doubao_raw and not doubao_loading)
+                else google_raw_for_ipa
+            )
+            if raw_eng and not raw_eng.startswith("❌") and len(raw_eng) < 35:
+                resolved_ipa = phonetic_symbol(raw_eng)
+                if resolved_ipa:
+                    phonetic = html_utils.escape(resolved_ipa)
 
         placeholder = self.html_vars.get('placeholder')
         
@@ -561,7 +567,6 @@ class FloatingWindow(QWidget, Ui_FloatingWindow):
         self.play_btn.show()
         
         # 动态根据当前所在屏幕可用高度，适配滚动区域的最大高度
-        from PySide6.QtGui import QGuiApplication
         screen = QGuiApplication.screenAt(self.pos())
         if not screen:
             screen = QGuiApplication.primaryScreen()
@@ -591,12 +596,14 @@ class FloatingWindow(QWidget, Ui_FloatingWindow):
         
         self.main_scroll.setFixedHeight(min(max_scroll_height, content_height))
         
-        # 自适应扩展大小 (不再强制 resize(1,1)，避免 AI 流式输出时抽搐闪烁)
+        # 自适应扩展大小，并通过单一复用防抖定时器收敛流式输出期间的二次重排与屏幕边界检查
         self.adjustSize()
-        # 加入微小延迟的自适应，确保富文本高度计算完成后能正确撑开窗口，防止按钮遮挡底部文字
-        QTimer.singleShot(10, self.adjustSize)
-        QTimer.singleShot(20, self._ensure_visible_on_screen)
-        QTimer.singleShot(50, self.update)
+        self._layout_settle_timer.start()
+
+    def _settle_window_layout(self):
+        self.adjustSize()
+        self._ensure_visible_on_screen()
+        self.update()
 
     def _ensure_visible_on_screen(self):
         """翻译结果撑开窗口后，检查是否溢出屏幕底端或右端，如果溢出则自动上移/左移"""
@@ -709,7 +716,10 @@ class FloatingWindow(QWidget, Ui_FloatingWindow):
                 
                 if msg.message == WM_HOTKEY:
                     if msg.wParam == HOTKEY_ID_SHOW:
-                        self.handle_show_window(reset=True)
+                        if self.isVisible() and (self.isActiveWindow() or self.input_edit.hasFocus()):
+                            self.hide()
+                        else:
+                            self.handle_show_window(reset=True)
                     elif msg.wParam == HOTKEY_ID_SNIP:
                         self.start_snipping()
                 

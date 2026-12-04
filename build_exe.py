@@ -18,6 +18,11 @@ EXCLUDED_MODULES = (
     "pytest",
     "pydoc",
     "doctest",
+    "pywin",
+    "pythonwin",
+    "win32ui",
+    "win32uiole",
+    "win32com",
     # 未使用的 PySide6 模块（仅使用 QtCore / QtGui / QtWidgets / QtNetwork）
     "PySide6.QtQml",
     "PySide6.QtQmlMeta",
@@ -73,6 +78,8 @@ PRUNABLE_INTERNAL_PATHS = (
     "pygame/libpng16-16.dll",
     "pygame/libwebp-7.dll",
     "pygame/libtiff-5.dll",
+    "Pythonwin",
+    "win32com",
 )
 
 PRUNABLE_INTERNAL_GLOBS = (
@@ -182,17 +189,36 @@ def prune_bundle(bundle_dir: Path) -> int:
     return removed_bytes
 
 
+def _is_file_locked(target: Path) -> bool:
+    if not target.exists():
+        return False
+    try:
+        with open(target, "r+b"):
+            return False
+    except OSError:
+        return True
+
+
 def build(deploy_dir=None, output_root=None):
     project_root = Path(__file__).parent.absolute()
     output_root = Path(output_root).expanduser().resolve() if output_root else project_root
     output_root.mkdir(parents=True, exist_ok=True)
 
-    # 清理历史构建
-    dist_dir = output_root / 'dist'
+    # 清理历史构建（若旧版 dist/ManboShot/ManboShot.exe 正在托盘运行被占用，则自动改输出至 dist/next，避免删半截报错）
+    base_dist_dir = output_root / 'dist'
+    running_exe = base_dist_dir / 'ManboShot' / 'ManboShot.exe'
+    if _is_file_locked(running_exe):
+        dist_dir = base_dist_dir / 'next'
+        print(f"⚠️ Detected running instance at {running_exe}; outputting fresh build to {dist_dir / 'ManboShot'}.")
+        if dist_dir.exists():
+            shutil.rmtree(dist_dir)
+    else:
+        dist_dir = base_dist_dir
+        if dist_dir.exists():
+            shutil.rmtree(dist_dir)
+
     build_dir = output_root / 'build'
     spec_dir = output_root / 'spec'
-    if dist_dir.exists():
-        shutil.rmtree(dist_dir)
     if build_dir.exists():
         shutil.rmtree(build_dir)
     if spec_dir.exists():

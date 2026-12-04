@@ -1,18 +1,89 @@
+import importlib.util
 import re
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from PySide6.QtCore import QObject, Signal, Slot
 from openai import APIConnectionError, APIStatusError, APITimeoutError, OpenAI
 import requests
-from bs4 import BeautifulSoup
+from requests.adapters import HTTPAdapter
 from core.config import logger, load_app_config
 
-try:
-    import eng_to_ipa as ipa
-    HAS_IPA = True
-except ImportError:
-    HAS_IPA = False
+HAS_IPA = importlib.util.find_spec("eng_to_ipa") is not None
+_ipa_module = None
+_ipa_lock = threading.Lock()
+
+_CJK_RE = re.compile(r'[\u4e00-\u9fff]')
+_LATIN_WORD_RE = re.compile(r'[a-zA-Z\u00C0-\u017F]+')
+
+_DEFAULT_REQUESTS_GET = requests.get
+_http_session_local = threading.local()
+
+_endpoint_lock = threading.Lock()
+_preferred_endpoint_index = 0
+_preferred_endpoint_until = 0.0
+_ENDPOINT_PREFERENCE_TTL = 300.0
+
+
+def _get_ipa_module():
+    """按需懒加载 eng_to_ipa，避免主程序冷启动时提前读取词典库。"""
+    global _ipa_module, HAS_IPA
+    if not HAS_IPA:
+        return None
+    if _ipa_module is None:
+        with _ipa_lock:
+            if _ipa_module is None:
+                try:
+                    import eng_to_ipa as ipa_mod
+                    _ipa_module = ipa_mod
+                except ImportError:
+                    HAS_IPA = False
+                    return None
+    return _ipa_module
+
+
+def _http_get(url: str, **kwargs):
+    """复用线程本地的 HTTP Keep-Alive 连接池，同时兼容单元测试对 requests.get 的 patch。"""
+    if requests.get is not _DEFAULT_REQUESTS_GET:
+        return requests.get(url, **kwargs)
+    session = getattr(_http_session_local, "session", None)
+    if session is None:
+        session = requests.Session()
+        adapter = HTTPAdapter(pool_connections=6, pool_maxsize=12)
+        session.mount("https://", adapter)
+        session.mount("http://", adapter)
+        _http_session_local.session = session
+    return session.get(url, **kwargs)
+
+
+def reset_google_endpoint_preference():
+    global _preferred_endpoint_index, _preferred_endpoint_until
+    with _endpoint_lock:
+        _preferred_endpoint_index = 0
+        _preferred_endpoint_until = 0.0
+
+
+def _ordered_google_endpoints():
+    total = len(GOOGLE_TRANSLATE_API_ENDPOINTS)
+    if requests.get is not _DEFAULT_REQUESTS_GET:
+        return [(idx, GOOGLE_TRANSLATE_API_ENDPOINTS[idx]) for idx in range(total)]
+    with _endpoint_lock:
+        pref = _preferred_endpoint_index if time.monotonic() < _preferred_endpoint_until else 0
+    order = [pref] + [idx for idx in range(total) if idx != pref]
+    return [(idx, GOOGLE_TRANSLATE_API_ENDPOINTS[idx]) for idx in order]
+
+
+def _record_working_google_endpoint(idx: int):
+    global _preferred_endpoint_index, _preferred_endpoint_until
+    if requests.get is not _DEFAULT_REQUESTS_GET:
+        return
+    with _endpoint_lock:
+        if idx != 0:
+            _preferred_endpoint_index = idx
+            _preferred_endpoint_until = time.monotonic() + _ENDPOINT_PREFERENCE_TTL
+        elif time.monotonic() >= _preferred_endpoint_until:
+            _preferred_endpoint_index = 0
 
 GOOGLE_TRANSLATE_API_URL = "https://translate.googleapis.com/translate_a/single"
 GOOGLE_TRANSLATE_API_ENDPOINTS = (
@@ -101,10 +172,16 @@ def extract_ai_message_content(response) -> str:
 
 def phonetic_symbol(text: str):
     """提取音标"""
-    if not text.strip() or len(text) > 50 or not HAS_IPA: return None
+    if not text.strip() or len(text) > 50 or not HAS_IPA:
+        return None
+    ipa_mod = _get_ipa_module()
+    if ipa_mod is None:
+        return None
     try:
-        clean_text = text.lower().strip()
-        ph = ipa.convert(clean_text)
+        clean_text = re.sub(r'^[.,\/#!$%\^&\*;:{}=\-_`~()?]+|[.,\/#!$%\^&\*;:{}=\-_`~()?]+$', '', text.strip())
+        if not clean_text or _CJK_RE.search(clean_text):
+            return None
+        ph = ipa_mod.convert(clean_text.lower())
         if "*" in ph or not ph:
             return None
         return f"/{ph}/"
@@ -135,12 +212,12 @@ def normalize_google_source_text(text: str) -> str:
 
     return normalized.lower() if normalized else text
 
-@lru_cache(maxsize=128)
+@lru_cache(maxsize=256)
 def google_translate_text(text: str, target: str) -> str:
     source_text = normalize_google_source_text(text) if target == 'zh-CN' else text
     last_error = None
 
-    for url, endpoint_params, response_format in GOOGLE_TRANSLATE_API_ENDPOINTS:
+    for endpoint_idx, (url, endpoint_params, response_format) in _ordered_google_endpoints():
         for attempt in range(GOOGLE_TRANSLATE_RETRIES):
             try:
                 params = {
@@ -149,7 +226,7 @@ def google_translate_text(text: str, target: str) -> str:
                     "tl": target,
                     "q": source_text,
                 }
-                response = requests.get(
+                response = _http_get(
                     url,
                     params=params,
                     headers=GOOGLE_TRANSLATE_HEADERS,
@@ -162,6 +239,7 @@ def google_translate_text(text: str, target: str) -> str:
                 else:
                     translated = "".join(part[0] for part in data[0] if part and part[0])
                 if translated:
+                    _record_working_google_endpoint(endpoint_idx)
                     return translated
                 raise RuntimeError("Google 翻译结果为空")
             except requests.HTTPError as e:
@@ -183,7 +261,9 @@ def google_translate_text(text: str, target: str) -> str:
     for url in GOOGLE_TRANSLATE_HTML_URLS:
         for _ in range(GOOGLE_TRANSLATE_RETRIES):
             try:
-                response = requests.get(
+                from bs4 import BeautifulSoup
+
+                response = _http_get(
                     url,
                     params={"sl": "auto", "tl": target, "q": source_text},
                     headers=GOOGLE_TRANSLATE_HEADERS,
@@ -213,7 +293,7 @@ def google_translate_text(text: str, target: str) -> str:
     raise RuntimeError("Google 翻译网络连接失败，请稍后重试")
 
 
-@lru_cache(maxsize=128)
+@lru_cache(maxsize=256)
 def google_translate_candidates(text: str, target: str) -> tuple[str, ...]:
     """获取用于选词高亮的多路候选译文（主译文 + 备选短语 dt=at + 词典释义 dt=bd）。"""
     source_text = normalize_google_source_text(text) if target == 'zh-CN' else text
@@ -227,7 +307,7 @@ def google_translate_candidates(text: str, target: str) -> tuple[str, ...]:
             candidates.append(cleaned)
 
     try:
-        response = requests.get(
+        response = _http_get(
             GOOGLE_TRANSLATE_API_URL,
             params=[
                 ("client", "gtx"),
@@ -272,9 +352,9 @@ def google_translate_candidates(text: str, target: str) -> tuple[str, ...]:
 
 def choose_google_translation_args(text: str) -> tuple[str, str]:
     # 计算中文字符个数
-    zh_count = len(re.findall(r'[\u4e00-\u9fff]', text))
+    zh_count = len(_CJK_RE.findall(text))
     # 计算英文/外语单词个数（匹配由字母或常见西方变音字母组成的单词块）
-    en_count = len(re.findall(r'[a-zA-Z\u00C0-\u017F]+', text))
+    en_count = len(_LATIN_WORD_RE.findall(text))
 
     if zh_count > en_count:
         # 中文比例大，翻译为英文
@@ -297,8 +377,8 @@ def safe_google_translate(text: str, source: str, target: str) -> str:
             para_info.append({"text": para, "is_target": True})
             continue
             
-        zh_count = len(re.findall(r'[\u4e00-\u9fff]', para))
-        en_count = len(re.findall(r'[a-zA-Z\u00C0-\u017F]+', para))
+        zh_count = len(_CJK_RE.findall(para))
+        en_count = len(_LATIN_WORD_RE.findall(para))
         
         is_target = False
         if target == 'zh-CN' and zh_count > en_count:
@@ -452,21 +532,29 @@ class TranslatorWorker(QObject):
                     if use_stream:
                         collected_messages = []
                         last_ui_update = 0
-                        for chunk in response:
-                            if self._current_task_id != task_id:
-                                logger.info(
-                                    f"Task {task_id} superseded by {self._current_task_id}. Breaking stream."
-                                )
-                                return
+                        try:
+                            for chunk in response:
+                                if self._current_task_id != task_id:
+                                    logger.info(
+                                        f"Task {task_id} superseded by {self._current_task_id}. Breaking stream."
+                                    )
+                                    return
 
-                            if chunk.choices and chunk.choices[0].delta.content:
-                                collected_messages.append(chunk.choices[0].delta.content)
-                                results["doubao"] = "".join(collected_messages)
+                                if chunk.choices and chunk.choices[0].delta.content:
+                                    collected_messages.append(chunk.choices[0].delta.content)
+                                    results["doubao"] = "".join(collected_messages)
 
-                                now = time.time()
-                                if now - last_ui_update > 0.1:
-                                    refresh_ui({"doubao_loading": True})
-                                    last_ui_update = now
+                                    now = time.time()
+                                    if now - last_ui_update > 0.08:
+                                        refresh_ui({"doubao_loading": True})
+                                        last_ui_update = now
+                        finally:
+                            close_stream = getattr(response, "close", None)
+                            if callable(close_stream):
+                                try:
+                                    close_stream()
+                                except Exception:
+                                    pass
                         translated = "".join(collected_messages).strip()
                     else:
                         translated = extract_ai_message_content(response)

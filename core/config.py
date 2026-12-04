@@ -1,6 +1,7 @@
 import os
 import sys
 import logging
+from logging.handlers import RotatingFileHandler
 import json
 import tempfile
 import threading
@@ -27,6 +28,9 @@ ENV_PATH = APP_DIR / '.env'
 load_dotenv(ENV_PATH)
 
 def _user_data_dir():
+    override = os.getenv("MAOBOSHOT_DATA_DIR")
+    if override:
+        return Path(override)
     base_dir = os.getenv("APPDATA") or os.getenv("LOCALAPPDATA")
     if base_dir:
         return Path(base_dir) / "MaoboShot"
@@ -109,7 +113,13 @@ def invalidate_config_cache():
 def load_app_config():
     global _config_cache, _config_cache_key
     with _config_lock:
-        if CONFIG_FILE.exists():
+        try:
+            exists = CONFIG_FILE.exists()
+        except OSError as e:
+            logger.warning(f"无法访问配置文件路径，使用默认配置: {e}")
+            return dict(DEFAULT_CONFIG)
+
+        if exists:
             try:
                 stat = CONFIG_FILE.stat()
                 cache_key = (str(CONFIG_FILE), stat.st_mtime_ns, stat.st_size)
@@ -171,14 +181,31 @@ HYBRID_THRESHOLD = 30  # 语音合成阈值
 LOG_FILE = USER_DATA_DIR / "manboshot_error.log"
 
 def setup_logging():
-    USER_DATA_DIR.mkdir(parents=True, exist_ok=True)
+    handlers = []
+    try:
+        USER_DATA_DIR.mkdir(parents=True, exist_ok=True)
+        handlers.append(
+            RotatingFileHandler(
+                LOG_FILE,
+                maxBytes=2 * 1024 * 1024,
+                backupCount=2,
+                encoding='utf-8',
+            )
+        )
+    except OSError:
+        # 目录只读、文件被高权限进程占用或沙盒受限时降级为控制台日志，避免导入崩溃
+        pass
+
+    if sys.stdout is not None:
+        handlers.append(logging.StreamHandler(sys.stdout))
+
+    if not handlers:
+        handlers.append(logging.NullHandler())
+
     logging.basicConfig(
         level=logging.INFO,
         format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
-        handlers=[
-            logging.FileHandler(LOG_FILE, encoding='utf-8'),
-            logging.StreamHandler(sys.stdout)
-        ]
+        handlers=handlers,
     )
 
 setup_logging()
