@@ -96,6 +96,12 @@ class TranslatorOptimizationTests(unittest.TestCase):
              patch.object(translator, "_get_ipa_module", return_value=SimpleNamespace(convert=lambda s: "həˈloʊ" if s == "hello" else f"{s}*")):
             self.assertEqual(translator.phonetic_symbol("Hello!"), "/həˈloʊ/")
 
+    def test_normalize_google_source_text_preserves_file_paths_commands_and_multiline_batches(self):
+        cmd = "Yes, and always allow 'git add build_exe.py ui/main_window.py; git commit -m \"perf\"'"
+        self.assertEqual(translator.normalize_google_source_text(cmd), cmd)
+        batched = "[[1]] build_exe.py\n[[2]] up-to-date status"
+        self.assertEqual(translator.normalize_google_source_text(batched), batched)
+
 
 class SnippingDirectArrayConversionTests(unittest.TestCase):
     @classmethod
@@ -214,26 +220,41 @@ class ScreenshotBatchTranslationTests(unittest.TestCase):
 
     @patch("ui.screenshot_translation.google_translate_text")
     def test_translate_texts_batched_combines_and_deduplicates_in_single_request(self, mock_translate):
-        mock_translate.return_value = "文件\n编辑\n视图"
+        mock_translate.return_value = "[[1]] 文件\n[[2]] 编辑\n[[3]] 视图"
 
         mapping = translate_texts_batched(["File", "Edit", "File", "View"], "zh-CN")
 
-        mock_translate.assert_called_once_with("File\nEdit\nView", "zh-CN")
+        mock_translate.assert_called_once_with("[[1]] File\n[[2]] Edit\n[[3]] View", "zh-CN")
         self.assertEqual(mapping, {"File": "文件", "Edit": "编辑", "View": "视图"})
 
     @patch("ui.screenshot_translation.google_translate_text")
-    def test_translate_texts_batched_falls_back_per_item_when_line_count_mismatches(self, mock_translate):
+    def test_translate_texts_batched_falls_back_only_for_missing_indexed_items(self, mock_translate):
         def side_effect(query, _target):
-            if "\n" in query:
-                # Simulate Google merging two lines into one
-                return "文件与编辑"
-            return {"File": "文件", "Edit": "编辑"}[query]
+            if "[[1]]" in query:
+                # Simulate marker [[2]] dropped in batch response
+                return "[[1]] 文件"
+            return {"Edit": "编辑"}[query]
 
         mock_translate.side_effect = side_effect
         mapping = translate_texts_batched(["File", "Edit"], "zh-CN")
 
         self.assertEqual(mapping, {"File": "文件", "Edit": "编辑"})
-        self.assertEqual(mock_translate.call_count, 3)
+        self.assertEqual(mock_translate.call_count, 2)
+
+    def test_screenshot_regions_merges_close_same_line_fragments_but_keeps_badges_and_distant_buttons_separate(self):
+        from core.ocr_regions import screenshot_regions
+
+        rows = [
+            ([[30, 30], [42, 30], [42, 48], [30, 48]], "3", 0.99),
+            ([[50, 30], [150, 30], [150, 48], [50, 48]], "git commit -m", 0.98),
+            ([[156, 30], [260, 30], [260, 48], [156, 48]], '"perf: optimize"', 0.99),
+            ([[320, 30], [360, 30], [360, 48], [320, 48]], "Skip", 0.99),
+        ]
+        regions = screenshot_regions(rows, 400, 80)
+        self.assertEqual(len(regions), 3)
+        self.assertEqual(regions[0].text, "3")
+        self.assertEqual(regions[1].text, 'git commit -m "perf: optimize"')
+        self.assertEqual(regions[2].text, "Skip")
 
 
 class ThemeHighlightAndTtsCacheTests(unittest.TestCase):

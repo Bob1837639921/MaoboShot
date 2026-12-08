@@ -23,9 +23,12 @@ def init_ocr_engine():
                 from rapidocr_onnxruntime import RapidOCR
 
                 engine = RapidOCR(
-                    det_limit_side_len=2048,
-                    det_box_thresh=0.3,
-                    det_unclip_ratio=1.6
+                    det_limit_side_len=1600,
+                    det_limit_type="max",
+                    det_thresh=0.22,
+                    det_box_thresh=0.22,
+                    det_unclip_ratio=1.6,
+                    text_score=0.35,
                 )
                 # 执行一次极小空白图预推理，触发 ONNX Runtime 内存分配与图优化，消除首次截图卡顿
                 dummy = np.full((32, 32, 3), 255, dtype=np.uint8)

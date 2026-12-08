@@ -359,7 +359,27 @@ class SnippingWidget(QWidget):
                     mode='edge',
                 )
 
+            # 对中小尺寸截图进行 2x 双三次插值放大：
+            # RapidOCR 检测器会自动按 det_limit_side_len=960 缩放到最佳感受野避免漏行，
+            # 同时识别器从 2x 高清图中裁剪行图，大幅保留英文单词间空格与细小字符精度
+            pad_h, pad_w = img_arr.shape[:2]
+            ocr_scale = 1.0
+            if pad_h < 960 and pad_w < 1920:
+                try:
+                    import cv2
+                    img_arr = cv2.resize(img_arr, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+                    ocr_scale = 2.0
+                except Exception:
+                    ocr_scale = 1.0
+
             result, _ = ocr(img_arr)
+            if result and ocr_scale != 1.0:
+                scaled_result = []
+                for item in result:
+                    if item and len(item) >= 2:
+                        scaled_box = [[pt[0] / ocr_scale, pt[1] / ocr_scale] for pt in item[0]]
+                        scaled_result.append((scaled_box, *item[1:]))
+                result = scaled_result
             if result:
                 text = self._restore_layout(result)
                 regions = screenshot_regions(result, image.width(), image.height())

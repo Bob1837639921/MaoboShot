@@ -200,7 +200,7 @@ def normalize_google_source_text(text: str) -> str:
     is_single_identifier = bool(re.fullmatch(r'[A-Za-z][A-Za-z0-9_$-]*', source))
     is_upper_identifier = bool(re.fullmatch(r'[A-Z][A-Z0-9_$-]{2,}', source))
 
-    if not (has_identifier_separator or (is_single_identifier and (has_camel_case or is_upper_identifier))):
+    if not (is_single_identifier and (has_identifier_separator or has_camel_case or is_upper_identifier)):
         return text
 
     normalized = source

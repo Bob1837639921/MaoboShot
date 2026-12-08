@@ -16,7 +16,8 @@ from ui.theme import theme_palette
 
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 _LETTER_RE = re.compile(r"[A-Za-z\u00C0-\u024F\u0400-\u04FF\u3040-\u30FF\uAC00-\uD7AF]")
-_BATCH_MAX_CHARS = 2800
+_BATCH_MARKER_RE = re.compile(r"\[\[\s*(\d+)\s*\]\]")
+_BATCH_MAX_CHARS = 2600
 
 
 def _region_needs_translation(text: str, target: str) -> bool:
@@ -35,8 +36,26 @@ def _region_needs_translation(text: str, target: str) -> bool:
     return True
 
 
+def _parse_indexed_batch_translation(translated_block: str, count: int) -> dict[int, str]:
+    """解析带 [[1]]...[[N]] 显式锚点的批量译文，避免跨行并句或错位。"""
+    matches = list(_BATCH_MARKER_RE.finditer(translated_block or ""))
+    if not matches:
+        return {}
+    parsed: dict[int, str] = {}
+    for pos, match in enumerate(matches):
+        idx = int(match.group(1))
+        if not (1 <= idx <= count) or idx in parsed:
+            continue
+        start = match.end()
+        end = matches[pos + 1].start() if pos + 1 < len(matches) else len(translated_block)
+        segment = translated_block[start:end].strip()
+        if segment:
+            parsed[idx] = " ".join(segment.splitlines()).strip()
+    return parsed
+
+
 def translate_texts_batched(texts: list[str], target: str, cancel_event=None) -> dict[str, str]:
-    """将多条 OCR 区域文本合并为批次请求翻译；若某批行数未对齐或异常，则自动降级逐条翻译。"""
+    """将多条 OCR 区域文本用 [[k]] 编号锚点合并请求翻译；缺失项自动降级逐条翻译，彻底杜绝串行与漏译。"""
     unique_texts: list[str] = []
     seen: set[str] = set()
     for raw in texts:
@@ -60,12 +79,13 @@ def translate_texts_batched(texts: list[str], target: str, cancel_event=None) ->
     current_batch: list[str] = []
     current_len = 0
     for item in unique_texts:
-        if current_batch and current_len + len(item) + 1 > _BATCH_MAX_CHARS:
+        entry_len = len(item) + 10
+        if current_batch and (len(current_batch) >= 20 or current_len + entry_len > _BATCH_MAX_CHARS):
             batches.append(current_batch)
             current_batch = []
             current_len = 0
         current_batch.append(item)
-        current_len += len(item) + 1
+        current_len += entry_len
     if current_batch:
         batches.append(current_batch)
 
@@ -78,14 +98,17 @@ def translate_texts_batched(texts: list[str], target: str, cancel_event=None) ->
         if len(batch) == 1:
             fallback_items.append(batch[0])
             continue
-        joined = "\n".join(batch)
+        joined = "\n".join(f"[[{i}]] {src}" for i, src in enumerate(batch, start=1))
         try:
             translated_block = google_translate_text(joined, target)
-            parts = [p.strip() for p in translated_block.split("\n")]
-            if len(parts) == len(batch) and all(parts):
-                for src, dst in zip(batch, parts):
+            parsed = _parse_indexed_batch_translation(translated_block, len(batch))
+            for i, src in enumerate(batch, start=1):
+                dst = parsed.get(i, "")
+                if dst:
                     results[src] = dst
-                continue
+                else:
+                    fallback_items.append(src)
+            continue
         except Exception as error:
             logger.warning("截图批量原位翻译降级为逐条请求: %s", type(error).__name__)
         fallback_items.extend(batch)
