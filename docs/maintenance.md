@@ -94,6 +94,8 @@ dist/ManboShot/
 
 `ManboShot.exe` 依赖同目录下的 `_internal`，发布时必须压缩整个文件夹。只有显式传入 `--deploy-dir` 时，构建脚本才会覆盖项目外的目标目录。
 
+本机日常更新可以在仓库根目录运行 `powershell -NoProfile -ExecutionPolicy Bypass -File .\rebuild-local.ps1`。脚本先独立打包，再更新 `%LOCALAPPDATA%\Programs\ManboShot` 下的完整程序，并通过桌面的 `ManboShot` 快捷方式启动。后续运行同一条命令即可沿用现有快捷方式。应用以普通用户权限启动。
+
 ## Release 检查清单
 
 1. 确认工作区干净，目标提交已推送到 `main`。
