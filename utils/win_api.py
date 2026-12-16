@@ -7,6 +7,11 @@ WM_HOTKEY = 0x0312
 WM_CLIPBOARDUPDATE = 0x031D
 WM_POWERBROADCAST = 0x0218
 PBT_APMRESUMEAUTOMATIC = 0x0012
+WM_MOUSEMOVE = 0x0200
+WM_LBUTTONDOWN = 0x0201
+WM_LBUTTONUP = 0x0202
+WM_RBUTTONDOWN = 0x0204
+WM_RBUTTONUP = 0x0205
 
 MOD_ALT = 0x0001
 VK_Q = 0x51
@@ -22,6 +27,83 @@ SINGLE_INSTANCE_MUTEX_NAME = "Local\\ManboShot_SingleInstance_Mutex"
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
 _instance_mutex_handle = None
+
+
+class MonitorInfo(ctypes.Structure):
+    _fields_ = [
+        ("size", wintypes.DWORD),
+        ("monitor", wintypes.RECT),
+        ("work_area", wintypes.RECT),
+        ("flags", wintypes.DWORD),
+    ]
+
+
+def monitor_pixel_bounds(hwnd):
+    """Return the native pixel bounds of the monitor containing the window."""
+    monitor_from_window = user32.MonitorFromWindow
+    monitor_from_window.argtypes = (wintypes.HWND, wintypes.DWORD)
+    monitor_from_window.restype = wintypes.HMONITOR
+    get_monitor_info = user32.GetMonitorInfoW
+    get_monitor_info.argtypes = (wintypes.HMONITOR, ctypes.POINTER(MonitorInfo))
+    get_monitor_info.restype = wintypes.BOOL
+
+    monitor_default_to_nearest = 2
+    monitor = monitor_from_window(hwnd, monitor_default_to_nearest)
+    info = MonitorInfo()
+    info.size = ctypes.sizeof(info)
+    if not monitor or not get_monitor_info(monitor, ctypes.byref(info)):
+        raise OSError("Could not get monitor pixel bounds")
+    rect = info.monitor
+    return rect.left, rect.top, rect.right, rect.bottom
+
+
+class SnippingMouseHook:
+    """Route pointer input on the selected monitor while the overlay is open."""
+
+    def __init__(self, bounds, post_event):
+        left, top, right, bottom = bounds
+        self.dragging = False
+        result_type = ctypes.c_ssize_t
+        hook_proc = ctypes.WINFUNCTYPE(result_type, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+        set_hook = user32.SetWindowsHookExW
+        set_hook.argtypes = (ctypes.c_int, hook_proc, wintypes.HINSTANCE, wintypes.DWORD)
+        set_hook.restype = wintypes.HHOOK
+        next_hook = user32.CallNextHookEx
+        next_hook.argtypes = (wintypes.HHOOK, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+        next_hook.restype = result_type
+        self._unhook = user32.UnhookWindowsHookEx
+        self._unhook.argtypes = (wintypes.HHOOK,)
+        self._unhook.restype = wintypes.BOOL
+
+        @hook_proc
+        def dispatch(code, message, data):
+            if code == 0:
+                # MSLLHOOKSTRUCT starts with the physical cursor coordinates.
+                point = wintypes.POINT.from_address(data)
+                inside = left <= point.x < right and top <= point.y < bottom
+                if message == WM_LBUTTONDOWN and inside:
+                    self.dragging = True
+                    post_event(message, point.x, point.y)
+                    return 1
+                if self.dragging and message in (WM_MOUSEMOVE, WM_LBUTTONUP):
+                    self.dragging = message != WM_LBUTTONUP
+                    post_event(message, min(max(point.x, left), right - 1), min(max(point.y, top), bottom - 1))
+                    if message == WM_LBUTTONUP:
+                        return 1
+                if inside and message in (WM_RBUTTONDOWN, WM_RBUTTONUP):
+                    if message == WM_RBUTTONUP:
+                        post_event(message, point.x, point.y)
+                    return 1
+            return next_hook(None, code, message, data)
+
+        self._callback = dispatch
+        self._handle = set_hook(14, self._callback, None, 0)  # WH_MOUSE_LL
+        if not self._handle:
+            raise OSError("Could not install the screenshot mouse hook")
+
+    def close(self):
+        if self._handle and self._unhook(self._handle):
+            self._handle = None
 
 
 def acquire_single_instance_mutex(mutex_name: str = SINGLE_INSTANCE_MUTEX_NAME) -> bool:

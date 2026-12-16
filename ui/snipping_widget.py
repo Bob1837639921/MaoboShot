@@ -1,11 +1,15 @@
 import threading
 from PySide6.QtWidgets import QWidget
-from PySide6.QtCore import Qt, Signal, QRect
+from PySide6.QtCore import Qt, Signal, QPoint, QRect
 from PySide6.QtGui import QPainter, QColor, QPen, QGuiApplication, QPixmap, QFont, QCursor, QImage
 
 from core.ocr_engine import get_ocr_engine, HAS_OCR
 from core.config import logger
 from core.ocr_regions import OCR_PADDING, screenshot_regions
+from utils.win_api import (
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP,
+    SnippingMouseHook, monitor_pixel_bounds,
+)
 
 
 def qimage_to_bgr_array(qimage: QImage):
@@ -69,6 +73,7 @@ def build_snipping_cursor(dpr: float = 1.0) -> QCursor:
 class SnippingWidget(QWidget):
     ocr_started_signal = Signal(int, object)
     ocr_finished_signal = Signal(int, str, object, object)
+    _native_pointer = Signal(int, int, int, int)
 
     def __init__(self):
         super().__init__()
@@ -80,6 +85,10 @@ class SnippingWidget(QWidget):
         self.is_drawing = False
         self.original_pixmap = None
         self.capture_id = 0
+        self._mouse_hook = None
+        self._monitor_bounds = None
+        self._pointer_session = 0
+        self._native_pointer.connect(self._handle_native_pointer, Qt.QueuedConnection)
 
     def start_capture(self):
         self.start_pos = None
@@ -94,14 +103,45 @@ class SnippingWidget(QWidget):
 
         if screen:
             self.setCursor(build_snipping_cursor(screen.devicePixelRatio()))
-            self.original_pixmap = screen.grabWindow(0)
             # Cover the active screen directly; fullscreen state can jump to the wrong monitor.
+            self.hide()
             self.setWindowState(Qt.WindowNoState)
             self.setGeometry(screen.geometry())
+            self.original_pixmap = screen.grabWindow(0)
+            if self.original_pixmap.isNull():
+                logger.error("截图失败：未获取到屏幕图像。")
+                return
 
             self.show()
             self.raise_()
             self.activateWindow()
+            try:
+                self._monitor_bounds = monitor_pixel_bounds(int(self.winId()))
+                self._pointer_session += 1
+                session = self._pointer_session
+                self._mouse_hook = SnippingMouseHook(
+                    self._monitor_bounds,
+                    lambda message, x, y: self._native_pointer.emit(session, message, x, y),
+                )
+            except OSError:
+                logger.warning("无法接管截图选区的鼠标输入。", exc_info=True)
+
+    def _handle_native_pointer(self, session, message, x, y):
+        if session != self._pointer_session or not self.isVisible():
+            return
+        left, top, right, bottom = self._monitor_bounds
+        position = QPoint(
+            (x - left) * self.width() // (right - left),
+            (y - top) * self.height() // (bottom - top),
+        )
+        if message == WM_LBUTTONDOWN:
+            self._begin_selection(position)
+        elif message == WM_MOUSEMOVE:
+            self._move_selection(position)
+        elif message == WM_LBUTTONUP:
+            self._finish_selection(position)
+        elif message == WM_RBUTTONUP:
+            self.close()
 
     def _pixmap_source_rect(self, logical_rect):
         """Map widget logical coordinates to the grabbed pixmap's pixel coordinates."""
@@ -178,34 +218,47 @@ class SnippingWidget(QWidget):
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
-            self.start_pos = event.position().toPoint()
-            self.end_pos = self.start_pos
-            self.is_drawing = True
-            self.update()
+            self._begin_selection(event.position().toPoint())
         elif event.button() == Qt.RightButton:
             # 右键随时取消截图
             self.close()
 
     def mouseMoveEvent(self, event):
-        if self.is_drawing:
-            self.end_pos = event.position().toPoint()
-            self.update()
+        self._move_selection(event.position().toPoint())
 
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.LeftButton:
-            self.is_drawing = False
-            self.end_pos = event.position().toPoint()
-            selection = None
-            if self.start_pos and self.end_pos:
-                x1 = min(self.start_pos.x(), self.end_pos.x())
-                y1 = min(self.start_pos.y(), self.end_pos.y())
-                w = abs(self.end_pos.x() - self.start_pos.x())
-                h = abs(self.end_pos.y() - self.start_pos.y())
-                if w > 10 and h > 10:
-                    selection = (x1, y1, w, h)
-            if selection:
-                self.process_image(*selection)
-            self.close()
+            self._finish_selection(event.position().toPoint())
+
+    def _begin_selection(self, position):
+        self.start_pos = position
+        self.end_pos = position
+        self.is_drawing = True
+        self.update()
+
+    def _move_selection(self, position):
+        if self.is_drawing:
+            self.end_pos = position
+            self.update()
+
+    def _finish_selection(self, position):
+        if not self.is_drawing:
+            return
+        self.is_drawing = False
+        self.end_pos = position
+        left = min(self.start_pos.x(), position.x())
+        top = min(self.start_pos.y(), position.y())
+        width = abs(position.x() - self.start_pos.x())
+        height = abs(position.y() - self.start_pos.y())
+        if width > 10 and height > 10:
+            self.process_image(left, top, width, height)
+        self.close()
+
+    def hideEvent(self, event):
+        if self._mouse_hook is not None:
+            self._mouse_hook.close()
+            self._mouse_hook = None
+        super().hideEvent(event)
 
     def closeEvent(self, event):
         # 截图完成或取消后立即释放全屏原图缓存，避免常驻托盘期间占用数十 MB 内存
