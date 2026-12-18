@@ -6,8 +6,8 @@ import re
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QTextEdit, QPushButton,
                                QFrame, QSystemTrayIcon, QMenu, QStyle, QApplication, QGraphicsDropShadowEffect)
 from PySide6.QtCore import Qt, Signal, Slot, QTimer, QThread, QPropertyAnimation, QEasingCurve, QEvent
-from PySide6.QtGui import QCursor, QAction, QIcon, QColor, QGuiApplication
-from ui.theme import normalize_theme, theme_palette
+from PySide6.QtGui import QImage, QKeySequence, QCursor, QAction, QIcon, QColor, QGuiApplication
+from ui.theme import effective_theme, theme_palette
 from ui.ui_main_window import Ui_FloatingWindow, apply_window_theme
 from ui.desktop_pet import DesktopPetWindow
 
@@ -20,6 +20,7 @@ from utils import desktop
 
 class FloatingWindow(QWidget, Ui_FloatingWindow):
     request_translation_signal = Signal(str)
+    retry_ai_signal = Signal(str, str)
     show_window_signal = Signal()
     trigger_snipping_signal = Signal()
     tts_status_signal = Signal(str)
@@ -46,11 +47,13 @@ class FloatingWindow(QWidget, Ui_FloatingWindow):
         self._layout_settle_timer.setInterval(18)
         self._layout_settle_timer.timeout.connect(self._settle_window_layout)
 
+        self.live = None
         self.setup_tray()
         self.tts_status_signal.connect(self.update_play_btn_status)
 
         if HAS_OCR:
             self.snipper = SnippingWidget()
+            self.snipper.live_selected.connect(self.start_live)
             self._capture_timer = QTimer(self)
             self._capture_timer.setSingleShot(True)
             self._capture_timer.timeout.connect(self.snipper.start_capture)
@@ -58,6 +61,10 @@ class FloatingWindow(QWidget, Ui_FloatingWindow):
             self.snipper.ocr_started_signal.connect(self.handle_ocr_started)
 
         self.setupUi(self)
+        self.setAcceptDrops(HAS_OCR)
+        self.input_edit.setAcceptDrops(False)
+        self.input_edit.viewport().setAcceptDrops(False)
+        QGuiApplication.styleHints().colorSchemeChanged.connect(self._system_theme_changed)
         self.apply_theme()
         self._init_workers()
         self._init_hotkeys()
@@ -83,7 +90,45 @@ class FloatingWindow(QWidget, Ui_FloatingWindow):
             QApplication.quit()
         super().closeEvent(event)
 
+    def start_live(self, screen=None, rect=None):
+        from ui.live_translation import LiveTranslation
+        if self.live:
+            self.live.stop()
+            self.live.deleteLater()
+        self.live = LiveTranslation(screen, rect)
+        logger.info("打开实时翻译，模式=%s", "跟随" if rect is None else "区域")
+        self.live.show()
+
+    def paste_image(self):
+        image = QApplication.clipboard().image()
+        if image.isNull():
+            self.tray_icon.showMessage("ManboShot", "剪贴板里没有图片")
+            return False
+        self.snipper.submit_image(image)
+        return True
+
+    def dragEnterEvent(self, event):
+        data = event.mimeData()
+        if data.hasImage() or (data.hasUrls() and data.urls()[0].isLocalFile()):
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        data = event.mimeData()
+        if data.hasImage():
+            image = data.imageData()
+            image = image.toImage() if hasattr(image, "toImage") else QImage(image)
+        elif data.urls() and data.urls()[0].isLocalFile():
+            image = QImage(data.urls()[0].toLocalFile())
+        else:
+            return
+        if not image.isNull():
+            event.acceptProposedAction()
+            self.snipper.submit_image(image)
+
     def eventFilter(self, obj, event):
+        if (HAS_OCR and obj is self.input_edit and event.type() == QEvent.KeyPress
+                and event.matches(QKeySequence.Paste) and QApplication.clipboard().mimeData().hasImage()):
+            return self.paste_image()
         if obj == self.input_edit and event.type() == QEvent.Type.KeyPress:
             if event.key() == Qt.Key.Key_Escape:
                 self._dismiss_window()
@@ -123,7 +168,7 @@ class FloatingWindow(QWidget, Ui_FloatingWindow):
 
     def _update_window_width(self, text=""):
         screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
-        target_width = min(theme_palette(self.theme)["width"], screen.availableGeometry().width())
+        target_width = min(getattr(self, "custom_width", 0) or theme_palette(self.theme)["width"], screen.availableGeometry().width())
         self.setFixedWidth(target_width)
         return target_width
 
@@ -183,14 +228,27 @@ class FloatingWindow(QWidget, Ui_FloatingWindow):
         if not self.input_edit.toPlainText().strip():
             return
         if not getattr(self, "_last_results", {}).get("google_enabled", True):
-            self._ensure_screenshot_preview().open_text_only(self.input_edit.toPlainText())
+            self._ensure_screenshot_preview().open_text_only(self.input_edit.toPlainText(), "ai")
+            return
+        text = self.input_edit.toPlainText().strip()
+        if text != getattr(self, "_last_translated_text", "").strip():
+            self.on_translate_clicked()
             return
         self.ai_retry_btn.hide()
-        self.on_translate_clicked()
+        self.retry_ai_signal.emit(text, self._last_results.get("google", ""))
+
+    def _system_theme_changed(self, *_):
+        if load_app_config().get("FOLLOW_SYSTEM"):
+            self.apply_theme()
 
     def apply_theme(self):
         config = load_app_config()
-        self.theme = normalize_theme(config.get("THEME"))
+        self.theme = effective_theme(config)
+        self.custom_width = config.get("WINDOW_WIDTH", 0)
+        self.custom_font_size = config.get("FONT_SIZE", 0)
+        opacity = config.get("WINDOW_OPACITY", 100) / 100
+        self.fade_anim.setEndValue(opacity)
+        self.setWindowOpacity(opacity)
         apply_window_theme(self, self.theme)
         self._update_window_width()
         self.adjustSize()
@@ -203,6 +261,7 @@ class FloatingWindow(QWidget, Ui_FloatingWindow):
         self.worker = TranslatorWorker()
         self.worker.moveToThread(self.thread)
         self.request_translation_signal.connect(self.worker.do_work)
+        self.retry_ai_signal.connect(self.worker.do_work)
         self.worker.finished_signal.connect(self._apply_worker_result)
         self.thread.start()
 
@@ -250,10 +309,15 @@ class FloatingWindow(QWidget, Ui_FloatingWindow):
         from ui.settings_window import SettingsWindow
         dialog = SettingsWindow(self)
         if dialog.exec():
+            self.selection_helper.cancel_pending()
+            if self.live and self.live.isVisible():
+                self.live.stop()
+                self.tray_icon.showMessage("实时字幕已停止", "请重新打开字幕，以使用新设置。")
             # 保存并重启 worker 的客户端
             self.worker.reload_client()
             self._init_hotkeys()  # 重新初始化热键与 Placeholder
             self.tray_icon.setup_menu()  # 重新加载托盘菜单文案
+            self.tray_icon.configure_updates()
             self.apply_theme()
             self.pet.reload_settings()
 
@@ -321,7 +385,7 @@ class FloatingWindow(QWidget, Ui_FloatingWindow):
         if getattr(self, "_last_results", {}).get("preview_id") == result["preview_id"]:
             self.update_translation(result)
 
-    def start_snipping(self, retry=False):
+    def start_snipping(self, retry=False, live=False):
         if not HAS_OCR or self._capture_timer.isActive() or self.snipper.isVisible():
             return
         # 只有刚关闭可见窗口时才等待桌面刷新，避免截到自己的窗口。
@@ -332,6 +396,7 @@ class FloatingWindow(QWidget, Ui_FloatingWindow):
         if self._screenshot_preview is not None:
             self._screenshot_preview.close()
         self._dismiss_window()
+        self.snipper.live_requested = live
         self._capture_timer.start(200 if wait_for_hide else 0)
 
     def on_input_changed(self):
@@ -467,6 +532,8 @@ class FloatingWindow(QWidget, Ui_FloatingWindow):
         if not getattr(self, 'current_text_for_speech', ''):
             return
             
+        if hasattr(self, "selection_helper") and results.get("preview_id") != getattr(self, "_last_results", {}).get("preview_id"):
+            self.selection_helper.cancel_pending()
         self._last_results = results
         target = choose_translation_target(getattr(self, "_last_translated_text", "") or self.current_text_for_speech)
         self.mode_label.setText("自动识别  →  " + ("英语" if target == "en" else "简体中文"))
@@ -553,7 +620,7 @@ class FloatingWindow(QWidget, Ui_FloatingWindow):
             self._base_ai_html = ai_html
             self.ai_copy_btn.setEnabled(bool(doubao_raw) and not doubao_loading)
             self.ai_copy_btn.setVisible(not bool(display_error))
-            self.ai_retry_btn.setVisible(bool(display_error) and not doubao_loading)
+            self.ai_retry_btn.setVisible(bool(display_error) and not is_loading)
 
         # Google 结果分立卡片渲染
         self.google_title_lbl.setText("Google 翻译")
@@ -602,7 +669,10 @@ class FloatingWindow(QWidget, Ui_FloatingWindow):
             margins = layout.contentsMargins()
             line_width = max(1, width - margins.left() - margins.right() - 2 * card.frameWidth())
             height += margins.top() + margins.bottom() + 2 * card.frameWidth()
-            height += layout.itemAt(0).sizeHint().height() + layout.spacing()
+            height += layout.itemAt(0).sizeHint().height()
+            if label.isHidden():
+                continue
+            height += layout.spacing()
             height += max(label.minimumSizeHint().height(), label.heightForWidth(line_width)) + 2
         height += self.scroll_layout.spacing() * max(0, len(cards) - 1)
         chrome = self.layout().minimumSize().height() - self.main_scroll.minimumHeight()
@@ -614,7 +684,11 @@ class FloatingWindow(QWidget, Ui_FloatingWindow):
     def _settle_window_layout(self):
         if not self.main_scroll.isHidden():
             self._fit_result_height()
-        self.adjustSize()
+            # 先同步 Qt 的最小高度约束，否则缩短内容后仍会沿用上一帧的窗口高度。
+            self.layout().activate()
+            self.resize(self.width(), self.layout().minimumSize().height())
+        else:
+            self.adjustSize()
         self._ensure_visible_on_screen()
         self.update()
 
@@ -782,8 +856,12 @@ class FloatingWindow(QWidget, Ui_FloatingWindow):
 
     @Slot()
     def shutdown(self):
+        if hasattr(self, "selection_helper"):
+            self.selection_helper.cancel_pending()
         if self._screenshot_preview is not None:
             self._screenshot_preview.close()
+        if getattr(self, "live", None):
+            self.live.stop()
         if hasattr(self, "snipper"):
             self._capture_timer.stop()
             self.snipper.capture_id += 1

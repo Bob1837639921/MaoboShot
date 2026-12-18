@@ -39,12 +39,16 @@ def bind(self):
     if vk_show:
         if not ctypes.windll.user32.RegisterHotKey(self.hwnd, HOTKEY_ID_SHOW, mod_show, vk_show):
             logger.warning(f"无法注册唤醒热键 {show_str}，可能被占用！")
+            if hasattr(self, "tray_icon"):
+                self.tray_icon.showMessage("快捷键注册失败", f"{show_str} 可能已被占用，请到通用设置更换。")
     else:
         logger.warning(f"唤醒热键 {show_str} 解析失败！")
 
     if vk_snip:
         if not ctypes.windll.user32.RegisterHotKey(self.hwnd, HOTKEY_ID_SNIP, mod_snip, vk_snip):
             logger.warning(f"无法注册截图热键 {snip_str}，可能被占用！")
+            if hasattr(self, "tray_icon"):
+                self.tray_icon.showMessage("快捷键注册失败", f"{snip_str} 可能已被占用，请到通用设置更换。")
     else:
         logger.warning(f"截图热键 {snip_str} 解析失败！")
 

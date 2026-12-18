@@ -73,6 +73,8 @@ def build_snipping_cursor(dpr: float = 1.0) -> QCursor:
 class SnippingWidget(QWidget):
     ocr_started_signal = Signal(int, object)
     ocr_finished_signal = Signal(int, str, object, object)
+    live_selected = Signal(object, object)
+    live_requested = False
     _native_pointer = Signal(int, int, int, int)
 
     def __init__(self):
@@ -276,13 +278,20 @@ class SnippingWidget(QWidget):
     def process_image(self, x, y, w, h):
         if not HAS_OCR:
             return
+        if self.live_requested:
+            self.live_requested = False
+            self.live_selected.emit(self.screen(), QRect(x, y, w, h))
+            return
         crop_rect = self._pixmap_source_rect(QRect(x, y, w, h))
         if crop_rect.isEmpty():
             return
+        self.submit_image(self.original_pixmap.copy(crop_rect).toImage())
+
+    def submit_image(self, image):
+        if image.isNull() or not HAS_OCR:
+            return
         self.capture_id += 1
         capture_id = self.capture_id
-        cropped = self.original_pixmap.copy(crop_rect)
-        image = cropped.toImage()
         image.setDevicePixelRatio(1)
         self.ocr_started_signal.emit(capture_id, image)
 

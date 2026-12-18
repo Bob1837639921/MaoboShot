@@ -59,6 +59,15 @@ USER_DATA_DIR = _user_data_dir()
 CONFIG_FILE = USER_DATA_DIR / "config.json"
 DEFAULT_CONFIG = {
     "SCREENSHOT_TRANSLATOR": "google",
+    "MERGE_PARAGRAPHS": False,
+    "REPAIR_BACKGROUND": False,
+    "LIVE_INTERVAL": 1500,
+    "WINDOW_WIDTH": 0,
+    "WINDOW_OPACITY": 100,
+    "FONT_SIZE": 0,
+    "FOLLOW_SYSTEM": False,
+    "CHECK_UPDATES": True,
+    "UPDATE_PUSH": False,
     "DOUBAO_API_KEY": os.getenv("DOUBAO_API_KEY", ""),
     "DOUBAO_MODEL_EP": os.getenv("DOUBAO_MODEL_EP", ""),
     "AI_BASE_URL": os.getenv("AI_BASE_URL", "https://ark.cn-beijing.volces.com/api/v3"),
@@ -89,8 +98,13 @@ _config_cache_key = None
 
 def _merge_config(data):
     merged = {**DEFAULT_CONFIG, **data}
-    if merged["SCREENSHOT_TRANSLATOR"] not in ("google", "ai"):
+    if merged["SCREENSHOT_TRANSLATOR"] not in ("google", "ai", "ocr"):
         merged["SCREENSHOT_TRANSLATOR"] = "google"
+    for key, low, high in (("LIVE_INTERVAL", 600, 10000), ("WINDOW_WIDTH", 440, 960),
+                           ("WINDOW_OPACITY", 55, 100), ("FONT_SIZE", 12, 26)):
+        value = merged[key]
+        if type(value) is not int or not low <= value <= high:
+            merged[key] = DEFAULT_CONFIG[key]
     if data.get("AI_TTS_PROVIDER") == "xiaomi":
         legacy_defaults = {
             "API_KEY": "",
@@ -192,6 +206,8 @@ LOG_FILE = USER_DATA_DIR / "manboshot_error.log"
 def setup_logging():
     handlers = []
     try:
+        if "unittest" in sys.modules or "pytest" in sys.modules:
+            return
         USER_DATA_DIR.mkdir(parents=True, exist_ok=True)
         handlers.append(
             RotatingFileHandler(

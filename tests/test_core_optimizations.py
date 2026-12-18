@@ -188,6 +188,35 @@ class UnifiedScreenshotLoadingDialogTests(unittest.TestCase):
             win.shutdown()
             win.hide()
 
+    def test_folding_releases_window_height(self):
+        from PySide6.QtTest import QTest
+        from PySide6.QtWidgets import QPushButton
+
+        class PreviewWindow(FloatingWindow):
+            def _init_hotkeys(self): pass
+            def _init_desktop_pet(self): pass
+            def setup_tray(self): pass
+
+        win = PreviewWindow()
+        try:
+            win.current_text_for_speech = "Sample"
+            win.show()
+            win.update_translation(dict(doubao="这里是第一行。\n这里是第二行。", google="示例"))
+            QTest.qWait(80)
+            before = win.height()
+            button = win.ai_card.findChild(QPushButton, "foldButton")
+            button.click()
+            QTest.qWait(80)
+            self.assertTrue(win.ai_result_lbl.isHidden())
+            self.assertLess(win.height(), before)
+            button.click()
+            QTest.qWait(80)
+            self.assertFalse(win.ai_result_lbl.isHidden())
+            self.assertEqual(win.height(), before)
+        finally:
+            win.shutdown()
+            win.hide()
+
     def test_preview_zoom_keeps_pointer_anchor_and_resets_between_captures(self):
         from PySide6.QtCore import QPoint, QPointF, Qt
         from PySide6.QtGui import QWheelEvent

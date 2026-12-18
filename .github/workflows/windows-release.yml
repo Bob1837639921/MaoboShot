@@ -1,0 +1,92 @@
+name: ManboShot Windows release
+on:
+  push:
+    tags: ['v*.*.*']
+permissions:
+  contents: write
+concurrency:
+  group: manboshot-release
+  cancel-in-progress: false
+jobs:
+  release:
+    if: github.repository == 'Bob1837639921/MaoboShot'
+    environment: manboshot-release
+    runs-on: windows-2025
+    env:
+      PYTHONUTF8: '1'
+      GH_REPO: Bob1837639921/MaoboShot
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.10'
+          architecture: x64
+      - name: Check tag and install pinned dependencies
+        run: |
+          $version = python -c "from core.version import VERSION;print(VERSION)"
+          if ($env:GITHUB_REF_NAME -cne "v$version" -or $version -notmatch '^\d+\.\d+\.\d+$') { throw 'Tag mismatch' }
+          python -m pip install -r requirements-dev.txt
+      - name: Test
+        run: python -m unittest discover -s tests
+      - name: Set up compiler
+        run: |
+          $file = Join-Path $env:RUNNER_TEMP 'inno.exe'
+          Invoke-WebRequest 'https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe' -OutFile $file
+          if ((Get-FileHash $file).Hash -ne '8a5a6711c3766a6e5fb74f280ba0e3551e719ce94538d901fdbd1f8f9920b3f0') { throw 'Invalid compiler digest' }
+          if ((Get-AuthenticodeSignature $file).Status -ne 'Valid') { throw 'Invalid compiler signature' }
+          $dir = Join-Path $env:RUNNER_TEMP 'Inno7'
+          $process = Start-Process -FilePath $file -ArgumentList "/CURRENTUSER /PORTABLE=1 /VERYSILENT /NORESTART /NOICONS /DIR=`"$dir`"" -WindowStyle Hidden -PassThru -Wait
+          if ($process.ExitCode -ne 0) { throw 'Inno Setup failed' }
+          "ISCC=$dir\ISCC.exe" | Out-File -Append $env:GITHUB_ENV
+      - name: Build
+        run: python build_exe.py
+      - name: Find previous portable archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $release = gh release view --json tagName,assets | ConvertFrom-Json
+          if ($LASTEXITCODE) { throw 'Could not check previous release' }
+          $version = $release.tagName.TrimStart('v')
+          if ([version]$version -ge [version]($env:GITHUB_REF_NAME.TrimStart('v'))) { throw 'Refusing to downgrade' }
+          $name = "ManboShot-Portable-$version.zip"
+          if ($release.assets.name -contains $name) {
+            gh release download $release.tagName --pattern $name --dir previous
+            if ($LASTEXITCODE) { throw 'Previous asset unavailable' }
+            "PREVIOUS=previous\$name" | Out-File -Append $env:GITHUB_ENV
+          }
+      - name: Package and sign
+        env:
+          MANBO_RELEASE_SEED: ${{ secrets.MANBO_RELEASE_SEED }}
+        run: |
+          if (!$env:MANBO_RELEASE_SEED) { throw 'Missing release signing key' }
+          $options = @('--bundle','dist\ManboShot')
+          if ($env:PREVIOUS) { $options += @('--previous',$env:PREVIOUS) }
+          python package_installer.py @options
+      - name: Publish verified release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $files = @(Get-ChildItem release -File | Select-Object -ExpandProperty FullName)
+          $notesPath = "docs/releases/$env:GITHUB_REF_NAME.md"
+          $notes = @('--generate-notes')
+          if (Test-Path -LiteralPath $notesPath) { $notes = @('--notes-file', $notesPath) }
+          gh release create $env:GITHUB_REF_NAME @files --verify-tag --draft @notes --title "ManboShot $env:GITHUB_REF_NAME"
+          if ($LASTEXITCODE) { throw 'Release upload failed' }
+          $releases = gh api "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" | ConvertFrom-Json
+          $assets = ($releases | Where-Object tag_name -eq $env:GITHUB_REF_NAME).assets
+          if ($assets.Count -ne $files.Count) { throw 'Incomplete release' }
+          foreach ($asset in $assets) {
+            $hash = (Get-FileHash -LiteralPath (Join-Path release $asset.name)).Hash
+            if ($asset.digest -ne "sha256:$hash") { throw 'Server digest mismatch' }
+          }
+          gh release edit $env:GITHUB_REF_NAME --draft=false --latest
+      - name: Notify subscribers
+        if: vars.MANBO_NOTIFY == 'true'
+        continue-on-error: true
+        run: Invoke-RestMethod -Method Post -Uri 'https://ntfy.sh/manboshot-bob1837639921-stable' -Body $env:GITHUB_REF_NAME

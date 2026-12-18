@@ -291,7 +291,7 @@ def google_translate_text(text: str, target: str) -> str:
                 last_error = e
                 break
 
-    logger.error(f"Google 翻译请求失败: {last_error}")
+    logger.error("Google 翻译请求失败: %s", type(last_error).__name__)
     raise RuntimeError("Google 翻译网络连接失败，请稍后重试")
 
 
@@ -511,7 +511,8 @@ class TranslatorWorker(QObject):
         self.executor.shutdown(wait=False, cancel_futures=True)
 
     @Slot(str)
-    def do_work(self, text):
+    @Slot(str, str)
+    def do_work(self, text, existing_google=None):
         self._current_task_id += 1
         task_id = self._current_task_id
         
@@ -521,14 +522,14 @@ class TranslatorWorker(QObject):
         results = {
             "doubao": "", 
             "doubao_error": "",
-            "google": "", 
+            "google": existing_google or "",
             "phonetic": phonetic_symbol(text),
             "ai_enabled": ai_enabled
         }
         loading_state = {
             "doubao_loading": ai_enabled,
             "doubao_retrying": False,
-            "google_loading": True
+            "google_loading": existing_google is None
         }
         google_source, google_target = choose_google_translation_args(text)
 
@@ -625,6 +626,8 @@ class TranslatorWorker(QObject):
         # 🏃‍♂️ 任务 B: Google
         def task_google():
             try:
+                if task_id != self._current_task_id:
+                    return
                 res = safe_google_translate(text, source=google_source, target=google_target)
                 if self._current_task_id == task_id:
                     results["google"] = res
@@ -636,8 +639,9 @@ class TranslatorWorker(QObject):
             refresh_ui({"google_loading": False})
 
         # 触发初始加载状态
-        refresh_ui({"doubao_loading": ai_enabled, "google_loading": True})
+        refresh_ui()
 
         if ai_enabled:
             self.executor.submit(task_doubao)
-        self.executor.submit(task_google)
+        if existing_google is None:
+            self.executor.submit(task_google)

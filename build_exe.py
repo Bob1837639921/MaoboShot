@@ -3,6 +3,7 @@ import os
 import shutil
 from pathlib import Path
 import PyInstaller.__main__
+from core.version import VERSION
 
 EXCLUDED_MODULES = (
     # 未使用的第三方与标准库模块
@@ -139,7 +140,7 @@ def build_pyinstaller_args(project_root: Path, dist_dir: Path, build_dir: Path, 
 
     # --- 🩹 补全动态加载依赖 ---
     args.extend([
-        '--collect-all=openai',               # 打包 openai
+        '--collect-submodules=openai',               # 打包 openai
         '--collect-all=jiter',                # 打包 jiter (Pydantic/OpenAI 底层依赖)
         '--collect-all=edge_tts',             # 打包 edge-tts
         '--collect-all=certifi',              # 打包 SSL 证书
@@ -231,7 +232,27 @@ def build(deploy_dir=None, output_root=None):
     spec_dir.mkdir(parents=True, exist_ok=True)
 
     args = build_pyinstaller_args(project_root, dist_dir, build_dir, spec_dir)
+    if os.name == "nt":
+        import subprocess
+        csc = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
+        guard = spec_dir / "ManboUpdate.exe"
+        subprocess.run([str(csc), "/nologo", "/target:winexe", "/platform:x64", "/optimize+",
+                        f"/out:{guard}", str(project_root / "UpdateGuard.cs")], check=True)
+        args.append(f"--add-data={guard};.")
 
+    numeric = tuple(map(int, VERSION.split("."))) + (0,)
+    version_file = spec_dir / "version.txt"
+    version_file.write_text(
+        f"""VSVersionInfo(ffi=FixedFileInfo(filevers={numeric}, prodvers={numeric}, mask=63,
+        flags=0, OS=0x40004, fileType=1, subtype=0, date=(0,0)), kids=[
+        StringFileInfo([StringTable('080404B0', [
+          StringStruct('FileDescription', 'ManboShot'),
+          StringStruct('ProductName', 'ManboShot'),
+          StringStruct('FileVersion', '{VERSION}'),
+          StringStruct('ProductVersion', '{VERSION}'),
+          StringStruct('OriginalFilename', 'ManboShot.exe')])]),
+        VarFileInfo([VarStruct('Translation', [2052,1200])])])""", encoding="utf-8")
+    args.append(f"--version-file={version_file}")
     print("Starting build...")
     print("Args:", " ".join(args))
     # PyInstaller resolves transitive DLLs from PATH. Put System32 first so a
@@ -257,6 +278,12 @@ def build(deploy_dir=None, output_root=None):
 
     source_dir = dist_dir / 'ManboShot'
     if source_dir.exists():
+        import subprocess
+        from utils.revision import base_revision
+        try:
+            (internal_dir / "revision.txt").write_text(base_revision(), encoding="ascii")
+        except (OSError, subprocess.SubprocessError):
+            print("No Git revision available.")
         freed_mb = prune_bundle(source_dir) / (1024 * 1024)
         print(f"Pruned unused bundle files: {freed_mb:.1f} MB freed.")
 

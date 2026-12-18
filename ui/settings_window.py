@@ -1,8 +1,8 @@
 from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel, 
                                QLineEdit, QTextEdit, QPushButton, QMessageBox, QComboBox,
                                QListWidget, QListWidgetItem, QStackedWidget, QWidget, QFrame, QScrollArea,
-                               QKeySequenceEdit, QCheckBox, QSlider, QToolButton, QButtonGroup, QSizePolicy)
-from PySide6.QtCore import QRectF, Qt, QSize
+                               QKeySequenceEdit, QSpinBox, QCheckBox, QSlider, QToolButton, QButtonGroup, QSizePolicy)
+from PySide6.QtCore import QRectF, Qt, QSize, Signal
 from PySide6.QtGui import QColor, QIcon, QKeySequence, QPainter, QPainterPath, QPixmap
 from core.config import load_app_config, save_app_config, ICON_PATH
 from core.pet_pack import discover_pet_packs
@@ -139,7 +139,7 @@ class SettingsWindow(QDialog):
         self.sidebar.setFocusPolicy(Qt.NoFocus)
         self.sidebar.currentRowChanged.connect(self.change_page)
 
-        items = ["AI 翻译", "语音与 TTS", "桌面宠物", "通用设置"]
+        items = ["AI 翻译", "语音与 TTS", "桌面宠物", "通用设置", "截图与外观"]
         for item_text in items:
             item = QListWidgetItem(item_text)
             item.setSizeHint(QSize(150, 44))
@@ -173,6 +173,7 @@ class SettingsWindow(QDialog):
         self.stacked_widget.addWidget(self.page_tts)
         self.stacked_widget.addWidget(self.page_pet)
         self.stacked_widget.addWidget(self.page_general)
+        self.stacked_widget.addWidget(self.create_capture_page())
 
         # ================= Bottom Buttons =================
         btn_layout = QHBoxLayout()
@@ -203,12 +204,13 @@ class SettingsWindow(QDialog):
 
     def change_page(self, index):
         self.stacked_widget.setCurrentIndex(index)
-        titles = ["AI 翻译", "语音与 TTS", "桌面宠物", "通用设置"]
+        titles = ["AI 翻译", "语音与 TTS", "桌面宠物", "通用设置", "截图与外观"]
         descriptions = [
             "连接兼容 OpenAI 格式的模型服务",
             "选择朗读引擎、服务商与声音风格",
             "管理桌面伙伴、结果气泡与角色资源",
             "点选主题即可预览，保存配置后应用到所有窗口。",
+            "选择截图引擎，调整实时识别和主窗口显示效果",
         ]
         if 0 <= index < len(titles):
             self.page_title.setText(titles[index])
@@ -243,23 +245,96 @@ class SettingsWindow(QDialog):
         card_layout.addLayout(inner_layout)
         return card
 
-    def create_ai_page(self):
+    connection_result = Signal(str)
+
+    def check_connection(self):
+        import threading
+        from core.translator import create_ai_client, friendly_ai_error
+        model = self.ep_input.text().strip()
+        client = create_ai_client({"DOUBAO_API_KEY": self.key_input.text(),
+                                   "AI_BASE_URL": self.base_url_input.text()})
+        if not client or not model:
+            self.connection_button.setText("请填写密钥和模型后重试")
+            return
+        self.connection_button.setEnabled(False)
+        self.connection_button.setText("正在测试…")
+
+        def test():
+            try:
+                result = client.chat.completions.create(
+                    model=model, timeout=10, stream=False,
+                    messages=[{"role": "user", "content": "Reply OK"}])
+                message = "连接成功" if result.choices else "服务返回空结果"
+            except Exception as error:
+                message = friendly_ai_error(error)
+            self.connection_result.emit(message)
+        threading.Thread(target=test, daemon=True).start()
+
+    def show_connection(self, message):
+        self.connection_button.setEnabled(True)
+        self.connection_button.setText("重新测试 · " + message)
+
+    def create_capture_page(self):
+        from utils.startup import startup_enabled
         page = QWidget()
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(20)
-
+        layout.setSpacing(12)
         engine_row = QHBoxLayout()
         engine_label = QLabel("截图翻译引擎")
         engine_label.setProperty("class", "input-label")
         self.screenshot_engine = ClearArrowComboBox()
         self.screenshot_engine.addItem("Google 翻译", "google")
         self.screenshot_engine.addItem("AI 翻译", "ai")
+        self.screenshot_engine.addItem("仅识别文字（离线）", "ocr")
         engine_label.setBuddy(self.screenshot_engine)
         engine_row.addWidget(engine_label)
         engine_row.addSpacing(12)
         engine_row.addWidget(self.screenshot_engine, 1)
         layout.addLayout(engine_row)
+
+        self.options = {}
+        for key, title in (("MERGE_PARAGRAPHS", "合并同一段落的相邻文字行"),
+                           ("REPAIR_BACKGROUND", "修复复杂图片背景（实验性）"),
+                           ("FOLLOW_SYSTEM", "跟随系统深色模式"),
+                           ("CHECK_UPDATES", "自动检查 GitHub 正式版更新（启动后及每 6 小时）"),
+                           ("UPDATE_PUSH", "实时更新提醒（连接 ntfy.sh，仅接收版本通知）")):
+            self.options[key] = QCheckBox(title)
+            layout.addWidget(self.options[key])
+        self.options["CHECK_UPDATES"].toggled.connect(self.options["UPDATE_PUSH"].setEnabled)
+        self.options["UPDATE_PUSH"].setEnabled(False)
+        self.startup = QCheckBox("登录 Windows 后自动启动")
+        enabled = startup_enabled()
+        self.startup.setEnabled(enabled is not None)
+        self.startup.setChecked(bool(enabled))
+        self.was_started = bool(enabled)
+        layout.addWidget(self.startup)
+        self.numbers = {}
+        for key, name, low, high, step, unit in (
+            ("LIVE_INTERVAL", "实时识别间隔", 600, 10000, 100, " ms"),
+            ("WINDOW_WIDTH", "主窗宽度", 440, 960, 20, " px"),
+            ("WINDOW_OPACITY", "主窗不透明度", 55, 100, 5, " %"),
+            ("FONT_SIZE", "原文与译文字号", 12, 26, 1, " px"),
+        ):
+            row = QHBoxLayout()
+            row.addWidget(QLabel(name), 1)
+            spin = self.numbers[key] = QSpinBox()
+            spin.setRange(low, high)
+            if key in ("WINDOW_WIDTH", "FONT_SIZE"):
+                spin.setMinimum(low-step)
+                spin.setSpecialValueText("跟随主题")
+            spin.setSingleStep(step)
+            spin.setSuffix(unit)
+            spin.setFixedWidth(150)
+            row.addWidget(spin)
+            layout.addLayout(row)
+        layout.addStretch()
+        return page
+
+    def create_ai_page(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(20)
 
         v_layout = QVBoxLayout()
         v_layout.setSpacing(10)
@@ -288,6 +363,10 @@ class SettingsWindow(QDialog):
         base_url_label.setProperty("class", "input-label")
         v_layout.addWidget(base_url_label)
         v_layout.addWidget(self.base_url_input)
+        self.connection_button = QPushButton("测试连接（发送一次简短请求）")
+        self.connection_button.clicked.connect(self.check_connection)
+        self.connection_result.connect(self.show_connection)
+        v_layout.addWidget(self.connection_button)
 
         card = self.create_card(
             "AI 大模型配置 (兼容 OpenAI 格式)", 
@@ -518,7 +597,12 @@ class SettingsWindow(QDialog):
 
     def _load_current(self):
         config = load_app_config()
-        self.screenshot_engine.setCurrentIndex(1 if config.get("SCREENSHOT_TRANSLATOR") == "ai" else 0)
+        self.screenshot_engine.setCurrentIndex(max(0, self.screenshot_engine.findData(config.get("SCREENSHOT_TRANSLATOR"))))
+        from core.config import DEFAULT_CONFIG
+        for key, box in self.options.items():
+            box.setChecked(bool(config.get(key, False)))
+        for key, spin in self.numbers.items():
+            spin.setValue(config.get(key, DEFAULT_CONFIG[key]))
         self.key_input.setText(config.get("DOUBAO_API_KEY", ""))
         self.ep_input.setText(config.get("DOUBAO_MODEL_EP", ""))
         self.base_url_input.setText(config.get("AI_BASE_URL", "https://ark.cn-beijing.volces.com/api/v3"))
@@ -680,6 +764,10 @@ class SettingsWindow(QDialog):
                 font-size: 13px;
                 font-weight: 500;
             }}
+            QSpinBox {{
+                background: {input_bg}; color: {text_main}; border: 1px solid {input_border};
+                border-radius: 6px; padding: 5px 8px; font-size: 13px;
+            }}
             QLineEdit, QTextEdit, QComboBox, QKeySequenceEdit {{
                 background-color: {input_bg};
                 color: {text_main};
@@ -793,6 +881,12 @@ class SettingsWindow(QDialog):
             QMessageBox.warning(self, "截图翻译", "选择 AI 翻译前，请填写 API Key 和模型名称或接入点。")
             (self.key_input if not self.key_input.text().strip() else self.ep_input).setFocus()
             return
+        keys = [edit.keySequence().toString() for edit in (self.hotkey_show_edit, self.hotkey_snip_edit)]
+        import re
+        if keys[0] == keys[1] or not all(re.fullmatch(r"(?:(?:Alt|Ctrl|Shift)\+)*(?:[A-Z0-9]|F[1-9]|F1[0-2])", key) for key in keys):
+            self.sidebar.setCurrentRow(3)
+            QMessageBox.warning(self, "快捷键冲突", "请设置两个不同的快捷键，使用字母、数字或 F1 至 F12。")
+            return
         theme_val = THEME_ORDER[self.theme_group.checkedId()]
         use_local_tts_val = (self.tts_combo.currentIndex() == 1)
         ai_tts_provider = "custom" if self.ai_tts_provider_combo.currentIndex() == 1 else "edge"
@@ -819,10 +913,21 @@ class SettingsWindow(QDialog):
             "PET_BUBBLE_ENABLED": self.pet_bubble_check.isChecked(),
             "PET_SCALE": self.pet_scale_slider.value(),
         }
+        new_config.update({key: box.isChecked() for key, box in self.options.items()})
+        for key, spin in self.numbers.items():
+            new_config[key] = 0 if spin.specialValueText() and spin.value() == spin.minimum() else spin.value()
         merged_config = load_app_config()
         merged_config.update(new_config)
         if not save_app_config(merged_config):
             QMessageBox.warning(self, "保存失败", "无法写入配置文件，请检查目录权限和磁盘空间。")
             return
+        if self.startup.isChecked() != self.was_started:
+            from utils.startup import set_startup
+            try:
+                set_startup(self.startup.isChecked())
+            except OSError:
+                QMessageBox.warning(self, "启动项", "无法更新 Windows 启动项，其他设置已保存。")
+                self.accept()
+                return
         QMessageBox.information(self, "成功", "设置已保存，立即生效！")
         self.accept()

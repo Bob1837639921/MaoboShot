@@ -301,6 +301,12 @@ class SelectionTranslationHelper(QObject):
             highlighted_html, hit = highlight_html_with_candidates(html, [first_line], span_style)
             getattr(self.window, attr_lbl).setText(highlighted_html if hit else html)
 
+    def cancel_pending(self):
+        self._selection_generation += 1
+        self._debounce_timer.stop()
+        self._pending_selection = ""
+        self._translation_cache.clear()
+
     def _start_pending_translation(self):
         selected_text = self._pending_selection
         current_selection = self.window.input_edit.textCursor().selectedText().replace(" ", "\n").strip()
@@ -313,11 +319,27 @@ class SelectionTranslationHelper(QObject):
             self._apply_translation_result(generation, selected_text, cached)
             return
 
+        result = getattr(self.window, "_last_results", {})
+        if result.get("ocr_only"):
+            return
+        if not result.get("google_enabled", True):
+            from core.config import load_app_config
+            _SELECTION_LOOKUP_EXECUTOR.submit(self._ai_selection, generation, selected_text, load_app_config())
+            return
         _SELECTION_LOOKUP_EXECUTOR.submit(
             self._translate_selection,
             generation,
             selected_text,
         )
+
+    def _ai_selection(self, generation, text, config):
+        from ui.screenshot_translation import translate_texts_batched
+        if generation != self._selection_generation:
+            return
+        _, target = choose_google_translation_args(text)
+        value = translate_texts_batched([text], target, ai_config=config).get(text)
+        if value and generation == self._selection_generation:
+            self.translation_ready.emit(generation, text, (value,))
 
     def reset_results(self):
         if hasattr(self.window, '_base_ai_html') and self.window._base_ai_html:

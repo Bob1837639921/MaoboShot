@@ -116,15 +116,25 @@ dist/ManboShot/
 
 本机日常更新可以在仓库根目录运行 `powershell -NoProfile -ExecutionPolicy Bypass -File .\rebuild-local.ps1`。脚本先独立打包，再更新 `%LOCALAPPDATA%\Programs\ManboShot` 下的完整程序，并通过桌面的 `ManboShot` 快捷方式启动。后续运行同一条命令即可沿用现有快捷方式。应用以普通用户权限启动。
 
-## Release 检查清单
+## 从 1.4.0 开始的签名和自动发布
+
+本地版本在 `core/version.py` 维护。更新清单采用 Ed25519 签名，公钥位于 `core/release_key.py`，与 Windows Authenticode 证书独立。构建私钥仅保存在构建用户的 `%LOCALAPPDATA%\ManboShotBuild\release-key.dpapi`，由 Windows 当前用户的 DPAPI 保护。不要提交这个文件。换电脑前安排安全备份，只有公钥或只有跨用户复制的 DPAPI 文件都无法恢复签名能力。不要用新的密钥覆盖现有项目身份。
+
+自动发布需要仓库启用 Actions 和 Release 写入权限。使用 manboshot-release 发布环境，部署策略仅允许匹配 v*.*.* 的标签。仅在维护者批准将签名密钥交由该仓库管理，并已限制标签创建权限、审查发布工作流后，使用已登录且有权限的 GitHub CLI 执行 `python release_signing.py configure-github`。此命令通过标准输入写入仓库的 manboshot-release 环境 Secret `MANBO_RELEASE_SEED`，不会把明文写到日志或命令行。未配置时，工作流会停止发布。可选仓库变量 `MANBO_NOTIFY=true` 会在发布后向公开的 ntfy.sh 频道发送版本号。客户端也需在“截图与外观”启用实时提醒。离线或未启用时沿用定时检查。
+
+推送与版本一致的 `vX.Y.Z` 标签会触发 `.github/workflows/windows-release.yml`。工作流执行测试、打包、创建草稿、比较 GitHub 资产摘要，全部通过才转为正式发布。不要同时手工创建同名 Release。构建前需确认版本高于最新正式版。上个正式版没有规范命名的绿色包时只生成完整安装包。增量包包含变化及新增文件，若存在需要删除的旧文件则仅发布完整包。自动升级前会核验复用文件，校验不匹配时改用完整包。
+
+升级监控程序只用于应用内的安装版更新。更新目录位于 `%APPDATA%\MaoboShot\updates`，断点文件按摘要命名。每次安装单独保存 `guard.log` 和 `upgrade.log`。监控程序会备份主程序、依赖、卸载器和卸载注册值，等待安装返回及新版启动信号。安装失败或约 45 秒内没有就绪信号时尝试还原。成功后移除备份，失败时保留诊断资料。断电、系统终止监控程序或磁盘损坏不在自动回滚的覆盖范围内。旧版 1.3.x 首次升级仍使用原版完整安装逻辑。
+
+## 手动 Release 检查清单
 
 1. 确认工作区干净，目标提交已推送到 `main`。
 2. 完成编译检查、自动测试与核心交互验证。
-3. 重新构建 `dist/ManboShot`，不要复用旧成品。
+3. 修改 `core/version.py`，配置 Inno Setup 7 后运行 `python package_installer.py`。
 4. 检查构建目录中不存在 `.env`、`config.json`、日志或真实密钥。
-5. 将完整目录压缩为 `ManboShot-windows-x64-vX.Y.Z.zip`。
+5. 核对 `ManboShot-Setup-X.Y.Z.exe`、`ManboShot-Portable-X.Y.Z.zip` 和校验清单的版本一致。
 6. 计算 SHA256，并在 Release 说明中提供校验值。
-7. 创建 `vX.Y.Z` 标签，上传压缩包并发布非草稿 Release。
+7. 创建 `vX.Y.Z` 标签，上传本次生成的全部文件（含 `ManboShot-X.Y.Z.signed` 及可用的增量包），确认安装包有 GitHub 生成的 SHA-256 digest，发布为最新正式 Release。应用会忽略预发布版和草稿。
 8. 下载 Release 资产进行一次解压启动验证。
 
 ## 安全注意

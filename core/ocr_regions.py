@@ -192,3 +192,30 @@ def restore_layout(ocr_result):
         formatted_lines.append(line_text)
 
     return "\n".join(formatted_lines)
+
+
+def merge_paragraphs(regions):
+    """仅合并同列、同字号且上一行未结束的连续正文，跳过表格和代码。"""
+    output = []
+    previous = None
+    for line in regions:
+        x, y, w, h = line.bounds
+        if previous:
+            px, py, pw, ph = previous.bounds
+            gap = y - py - ph
+            if (0 <= gap <= ph * .65 and abs(x-px) <= ph * .6
+                    and .8 * ph <= h <= 1.2 * ph and pw >= ph * 9
+                    and w <= pw * 1.3 and len(previous.text) >= 14
+                    and not re.search(r"[.!?。！？:：;；]|[{}=<>\/]", previous.text[-1:])
+                    and not re.search(r"[{}=<>\/]|^[-•#]|^\d+[.)]", previous.text + " " + line.text)
+                    and not re.match(r"[-•#]|\d+[.)]", line.text)):
+                block = output.pop()
+                bx, by, bw, bh = block.bounds
+                left = min(x, bx)
+                line_text = _join_region_text(block.text, line.text)
+                output.append(OcrRegion(line_text, (left, by, max(bx+bw, x+w)-left, y+h-by)))
+                previous = line
+                continue
+        output.append(line)
+        previous = line
+    return tuple(output)

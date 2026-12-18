@@ -57,3 +57,15 @@ THEME_PALETTES = {
 
 def theme_palette(theme_name):
     return THEME_PALETTES[normalize_theme(theme_name)]
+
+
+def effective_theme(config):
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QGuiApplication
+    theme = normalize_theme(config.get("THEME"))
+    if config.get("FOLLOW_SYSTEM"):
+        if QGuiApplication.styleHints().colorScheme() == Qt.ColorScheme.Dark:
+            return "raycast"
+        if theme == "raycast":
+            return "fluent"
+    return theme

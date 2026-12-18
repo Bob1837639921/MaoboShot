@@ -27,3 +27,6 @@ mpv/
 # 敏感信息 (虽然你代码里改了，但防止有其他文件)
 key.txt
 secrets.py
+*.dpapi
+*.pfx
+*.p12

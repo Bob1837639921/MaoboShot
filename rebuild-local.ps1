@@ -22,13 +22,26 @@ try {
     }
     if (-not $ownsMutex) { throw 'A local ManboShot rebuild is already running.' }
 
+    $bundle = Join-Path $stageDir 'dist\ManboShot'
     & $python (Join-Path $PSScriptRoot 'build_exe.py') --output-root $stageDir
     if ($LASTEXITCODE -ne 0) { throw "Packaging failed (exit code $LASTEXITCODE)." }
-
-    $bundle = Join-Path $stageDir 'dist\ManboShot'
     if (-not (Test-Path -LiteralPath (Join-Path $bundle 'ManboShot.exe') -PathType Leaf) -or
         -not (Test-Path -LiteralPath (Join-Path $bundle '_internal\icon.ico') -PathType Leaf)) {
         throw 'The new package is missing the executable or bundled icon.'
+    }
+
+    # Let Inno Setup own file tracking for managed installations.
+    $managed = Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\ManboShot.Desktop_is1' -ErrorAction SilentlyContinue
+    if ($managed) {
+        $installDir = $managed.InstallLocation.TrimEnd('\')
+        $installedExe = Join-Path $installDir 'ManboShot.exe'
+        & $python (Join-Path $PSScriptRoot 'package_installer.py') --bundle $bundle
+        if ($LASTEXITCODE -ne 0) { throw 'Installer build failed.' }
+        $version = (Get-Item -LiteralPath (Join-Path $bundle 'ManboShot.exe')).VersionInfo.ProductVersion
+        $installer = Join-Path $PSScriptRoot "release\ManboShot-Setup-$version.exe"
+        if (-not (Test-Path -LiteralPath $installer -PathType Leaf)) { throw 'Missing setup.' }
+    } elseif (Test-Path -LiteralPath (Join-Path $installDir 'unins000.exe')) {
+        throw 'Unregistered installer detected. Run setup manually.'
     }
 
     $running = Get-Process -Name ManboShot -ErrorAction SilentlyContinue |
@@ -40,6 +53,13 @@ try {
         }
     }
 
+    if ($managed) {
+        $upgrade = Start-Process -FilePath $installer -ArgumentList '/VERYSILENT /NORESTART /SUPPRESSMSGBOXES' -WindowStyle Hidden -Wait -PassThru
+        if ($upgrade.ExitCode) { throw "Upgrade failed: $($upgrade.ExitCode)" }
+        Start-Process -FilePath $installedExe -ArgumentList '--no-admin' -WindowStyle Hidden
+        Write-Output "Upgraded: $installedExe"
+        return
+    }
     if (Test-Path -LiteralPath $installDir) {
         $previousInstall = Get-Item -LiteralPath $installDir
         if (-not (Test-Path -LiteralPath $installedExe -PathType Leaf) -or

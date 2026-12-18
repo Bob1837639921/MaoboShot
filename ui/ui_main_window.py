@@ -219,6 +219,21 @@ class Ui_FloatingWindow:
                 Qt.TextSelectableByMouse | Qt.LinksAccessibleByMouse
             )
 
+            fold = QPushButton("收起")
+            fold.setObjectName("foldButton")
+            fold.setFixedSize(54, 28)
+            fold.setCheckable(True)
+            fold.setCursor(Qt.PointingHandCursor)
+            fold.setFocusPolicy(Qt.NoFocus)
+
+            def toggle(collapsed):
+                result_label.setHidden(collapsed)
+                fold.setText("展开" if collapsed else "收起")
+                window._fit_result_height()
+                window._layout_settle_timer.start()
+
+            fold.toggled.connect(toggle)
+            header.insertWidget(2, fold)
             card_layout.addLayout(header)
             card_layout.addWidget(result_label)
             return card, title_label, result_label, copy_button, header
@@ -284,7 +299,9 @@ class Ui_FloatingWindow:
 
 def apply_window_theme(window, theme_name):
     theme_name = normalize_theme(theme_name)
-    palette = theme_palette(theme_name)
+    palette = theme_palette(theme_name).copy()
+    if getattr(window, "custom_font_size", 0):
+        palette["size"] = window.custom_font_size
     window_bg = palette["window_bg"]
     surface = palette["surface"]
     surface_subtle = palette["surface_subtle"]
@@ -423,6 +440,7 @@ def apply_window_theme(window, theme_name):
             f"font-size: {palette['size'] + int(minimal and card is window.ai_card)}px;"
             f"selection-background-color: {primary}; selection-color: white;"
         )
+        card.findChild(QPushButton, "foldButton").setStyleSheet(tool_style)
         copy.setStyleSheet(tool_style + f"QPushButton:disabled {{ color: {muted}; }}")
     window.ai_retry_btn.setStyleSheet(
         f"""
