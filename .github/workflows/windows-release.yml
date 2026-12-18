@@ -1,5 +1,11 @@
 name: ManboShot Windows release
 on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing version tag to rebuild
+        required: true
+        type: string
   push:
     tags: ['v*.*.*']
 permissions:
@@ -13,6 +19,7 @@ jobs:
     environment: manboshot-release
     runs-on: windows-2025
     env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
       PYTHONUTF8: '1'
       GH_REPO: Bob1837639921/MaoboShot
     timeout-minutes: 40
@@ -22,6 +29,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
           persist-credentials: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
@@ -29,8 +37,12 @@ jobs:
           architecture: x64
       - name: Check tag and install pinned dependencies
         run: |
+          $tempDir = Join-Path $env:RUNNER_TEMP 'ManboBuild'
+          New-Item -ItemType Directory -Force -Path $tempDir | Out-Null
+          "TEMP=$tempDir" | Out-File -Append $env:GITHUB_ENV
+          "TMP=$tempDir" | Out-File -Append $env:GITHUB_ENV
           $version = python -c "from core.version import VERSION;print(VERSION)"
-          if ($env:GITHUB_REF_NAME -cne "v$version" -or $version -notmatch '^\d+\.\d+\.\d+$') { throw 'Tag mismatch' }
+          if ($env:RELEASE_TAG -cne "v$version" -or $version -notmatch '^\d+\.\d+\.\d+$') { throw 'Tag mismatch' }
           python -m pip install -r requirements-dev.txt
       - name: Test
         run: python -m unittest discover -s tests
@@ -53,7 +65,7 @@ jobs:
           $release = gh release view --json tagName,assets | ConvertFrom-Json
           if ($LASTEXITCODE) { throw 'Could not check previous release' }
           $version = $release.tagName.TrimStart('v')
-          if ([version]$version -ge [version]($env:GITHUB_REF_NAME.TrimStart('v'))) { throw 'Refusing to downgrade' }
+          if ([version]$version -ge [version]($env:RELEASE_TAG.TrimStart('v'))) { throw 'Refusing to downgrade' }
           $name = "ManboShot-Portable-$version.zip"
           if ($release.assets.name -contains $name) {
             gh release download $release.tagName --pattern $name --dir previous
@@ -73,20 +85,20 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $files = @(Get-ChildItem release -File | Select-Object -ExpandProperty FullName)
-          $notesPath = "docs/releases/$env:GITHUB_REF_NAME.md"
+          $notesPath = "docs/releases/$env:RELEASE_TAG.md"
           $notes = @('--generate-notes')
           if (Test-Path -LiteralPath $notesPath) { $notes = @('--notes-file', $notesPath) }
-          gh release create $env:GITHUB_REF_NAME @files --verify-tag --draft @notes --title "ManboShot $env:GITHUB_REF_NAME"
+          gh release create $env:RELEASE_TAG @files --verify-tag --draft @notes --title "ManboShot $env:RELEASE_TAG"
           if ($LASTEXITCODE) { throw 'Release upload failed' }
           $releases = gh api "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" | ConvertFrom-Json
-          $assets = ($releases | Where-Object tag_name -eq $env:GITHUB_REF_NAME).assets
+          $assets = ($releases | Where-Object tag_name -eq $env:RELEASE_TAG).assets
           if ($assets.Count -ne $files.Count) { throw 'Incomplete release' }
           foreach ($asset in $assets) {
             $hash = (Get-FileHash -LiteralPath (Join-Path release $asset.name)).Hash
             if ($asset.digest -ne "sha256:$hash") { throw 'Server digest mismatch' }
           }
-          gh release edit $env:GITHUB_REF_NAME --draft=false --latest
+          gh release edit $env:RELEASE_TAG --draft=false --latest
       - name: Notify subscribers
         if: vars.MANBO_NOTIFY == 'true'
         continue-on-error: true
-        run: Invoke-RestMethod -Method Post -Uri 'https://ntfy.sh/manboshot-bob1837639921-stable' -Body $env:GITHUB_REF_NAME
+        run: Invoke-RestMethod -Method Post -Uri 'https://ntfy.sh/manboshot-bob1837639921-stable' -Body $env:RELEASE_TAG

@@ -53,7 +53,7 @@ class PetPackTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             (root / "sprite.png").write_bytes(b"placeholder")
-            frames = root / "frames"
+            frames = root.resolve() / "frames"
             frames.mkdir()
             (frames / "00.png").write_bytes(b"frame-0")
             (frames / "01.png").write_bytes(b"frame-1")
