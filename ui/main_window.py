@@ -29,6 +29,8 @@ class FloatingWindow(QWidget, Ui_FloatingWindow):
         super().__init__()
         # 移除边框，保持置顶，工具窗口(不在任务栏显示)
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | desktop.WINDOW_TYPE)
+        from ui.brand import app_icon
+        self.setWindowIcon(app_icon())
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setFocusPolicy(Qt.StrongFocus) 
         

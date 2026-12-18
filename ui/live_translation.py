@@ -47,6 +47,8 @@ class LiveTranslation(QDialog):
         self.config = load_app_config()
         self.engine = self.config.get("SCREENSHOT_TRANSLATOR", "google")
         mode = "鼠标跟随 · 420 × 88" if rect is None else "区域字幕"
+        from ui.brand import app_icon
+        self.setWindowIcon(app_icon())
         self.setWindowTitle(f"{mode} · {self.engine.upper()}")
         self.output = QTextBrowser()
         self.output.setOpenExternalLinks(False)

@@ -22,7 +22,7 @@ class ManboShotTrayIcon(QSystemTrayIcon):
             
         self.activated.connect(self.on_tray_icon_activated)
         self.push_stop = None
-        self.release_hint.connect(self.auto_check)
+        self.release_hint.connect(self.on_release_hint)
         self.available = None
         self.update_dialog = None
         self.notified = ""
@@ -52,6 +52,12 @@ class ManboShotTrayIcon(QSystemTrayIcon):
                 QTimer.singleShot(8000, self.auto_check)
         else:
             self.update_timer.stop()
+
+    def on_release_hint(self):
+        # GitHub's latest release endpoint can serve the previous response for 60 seconds.
+        if self.update_timer.isActive():
+            self.auto_check()
+            QTimer.singleShot(75000, self.auto_check)
 
     def auto_check(self):
         if self.update_timer.isActive():

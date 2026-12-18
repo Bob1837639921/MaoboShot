@@ -237,7 +237,7 @@ def build(deploy_dir=None, output_root=None):
         csc = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
         guard = spec_dir / "ManboUpdate.exe"
         subprocess.run([str(csc), "/nologo", "/target:winexe", "/platform:x64", "/optimize+",
-                        f"/out:{guard}", str(project_root / "UpdateGuard.cs")], check=True)
+                        f"/win32icon:{project_root / 'icon.ico'}", f"/out:{guard}", str(project_root / "UpdateGuard.cs")], check=True)
         args.append(f"--add-data={guard};.")
 
     numeric = tuple(map(int, VERSION.split("."))) + (0,)

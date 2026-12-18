@@ -47,7 +47,10 @@ def main():
         logger.warning("无法启用崩溃诊断")
     logger.info("启动主进程，PID=%d", os.getpid())
     # 初始化应用
+    from ui.brand import set_process_identity, app_icon
+    set_process_identity()
     app = QApplication(sys.argv)
+    app.setWindowIcon(app_icon())
     from core.version import VERSION
     app.setApplicationName("ManboShot")
     app.setApplicationVersion(VERSION)

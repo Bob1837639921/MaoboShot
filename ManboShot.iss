@@ -58,8 +58,8 @@ Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: 
 Name: "startup"; Description: "登录 Windows 时启动 ManboShot"; GroupDescription: "启动选项"; Flags: unchecked; Check: not AlreadyStarts
 
 [Icons]
-Name: "{userprograms}\ManboShot"; Filename: "{app}\ManboShot.exe"; Parameters: "--no-admin"; WorkingDir: "{app}"
-Name: "{userdesktop}\ManboShot"; Filename: "{app}\ManboShot.exe"; Parameters: "--no-admin"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{userprograms}\ManboShot"; Filename: "{app}\ManboShot.exe"; Parameters: "--no-admin"; WorkingDir: "{app}"; AppUserModelID: "ManboShot.Desktop"
+Name: "{userdesktop}\ManboShot"; Filename: "{app}\ManboShot.exe"; Parameters: "--no-admin"; WorkingDir: "{app}"; Tasks: desktopicon; AppUserModelID: "ManboShot.Desktop"
 
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "ManboShot"; ValueData: """{app}\ManboShot.exe"" --no-admin"; Tasks: startup

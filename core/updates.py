@@ -6,6 +6,9 @@ import re
 import tempfile
 import json
 import sys
+import time
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from core.config import USER_DATA_DIR
 from core.release_key import PUBLIC_KEY
 
@@ -128,6 +131,84 @@ def partial_path(update):
     return USER_DATA_DIR / "updates" / (update.digest + ".part")
 
 
+def _range_download(update, partial, offset, progress, check_cancelled):
+    """Keep at most four 2 MiB segments in memory. Commit contiguous bytes only."""
+    block = 2 * 1024 * 1024
+    received = {}
+    initial = offset
+    lock = threading.Lock()
+    stop = threading.Event()
+    local = threading.local()
+    sessions = []
+
+    def fetch(start):
+        if not hasattr(local, "session"):
+            local.session = requests.Session()
+            local.url = update.url
+            with lock:
+                sessions.append(local.session)
+        end = min(update.size, start + block) - 1
+        headers = {"Range": f"bytes={start}-{end}", "Accept-Encoding": "identity"}
+        for attempt in range(3):
+            check_cancelled()
+            if stop.is_set():
+                return None
+            try:
+                with local.session.get(local.url, headers=headers, stream=True, timeout=(8, 20)) as response:
+                    if not response.url.startswith("https://"):
+                        raise ValueError("insecure redirect")
+                    if response.status_code in (200, 416):
+                        return None
+                    response.raise_for_status()
+                    if (response.status_code != 206 or response.headers.get("Content-Range")
+                            != f"bytes {start}-{end}/{update.size}"):
+                        return None
+                    local.url = response.url
+                    data = bytearray()
+                    for chunk in response.iter_content(65536):
+                        check_cancelled()
+                        if stop.is_set():
+                            return None
+                        if len(data) + len(chunk) > end - start + 1:
+                            return None
+                        data.extend(chunk)
+                        if progress:
+                            with lock:
+                                received[start] = max(received.get(start, 0), len(data))
+                                progress(initial + sum(received.values()))
+                    if len(data) == end - start + 1:
+                        return data
+                    raise requests.ConnectionError("incomplete range")
+            except requests.RequestException:
+                local.url = update.url
+                if attempt == 2:
+                    return None
+                time.sleep(.4 * (attempt + 1))
+
+    if progress:
+        progress(offset)
+    try:
+        with ThreadPoolExecutor(max_workers=4, thread_name_prefix="update-range") as workers:
+            pending = [workers.submit(fetch, start) for start in range(offset, min(update.size, offset+4*block), block)]
+            next_start = offset + 4 * block
+            with partial.open("ab") as out:
+                while pending:
+                    check_cancelled()
+                    data = pending.pop(0).result()
+                    if data is None:
+                        stop.set()
+                        break
+                    out.write(data)
+                    offset += len(data)
+                    if next_start < update.size:
+                        pending.append(workers.submit(fetch, next_start))
+                        next_start += block
+    finally:
+        for session in sessions:
+            session.close()
+    return offset
+
+
 def download(update, progress=None, cancel=None):
     def check_cancelled():
         if cancel is not None and cancel.is_set():
@@ -144,6 +225,9 @@ def download(update, progress=None, cancel=None):
     if offset > update.size:
         partial.unlink()
         offset = 0
+    if update.size - offset >= 8 * 1024 * 1024:
+        offset = _range_download(update, partial, offset, progress, check_cancelled)
+        check_cancelled()
     if offset < update.size:
         headers = {"Accept-Encoding": "identity"}
         if offset:

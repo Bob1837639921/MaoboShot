@@ -69,6 +69,8 @@ class UpdateDialog(QDialog):
     def __init__(self, update):
         super().__init__(None, Qt.Dialog | Qt.WindowCloseButtonHint | Qt.WindowTitleHint)
         self.setAttribute(Qt.WA_QuitOnClose, False)
+        from ui.brand import app_icon
+        self.setWindowIcon(app_icon())
         self.setWindowTitle("ManboShot · 软件更新")
         self.managed = managed_install()
         if not self.managed and update.fallback:
@@ -141,7 +143,7 @@ class UpdateDialog(QDialog):
 
     def refresh_details(self):
         kind = "增量更新" if self.release.delta else "完整更新"
-        self.details.setText(f"{VERSION}  →  {self.release.version}     ·     {kind}   {self.release.size/1048576:.1f} MB")
+        self.details.setText(f"{VERSION}  →  {self.release.version}     ·     {kind}   {self.release.size/1048576:.1f} MiB")
 
     def skip_version(self):
         self.skipped.emit(self.release.version)
@@ -198,8 +200,14 @@ class UpdateDialog(QDialog):
             percent = received * 100 // self.release.size
             rate = (received-self.state.get("offset", 0)) / 1048576 / max(.1, time.monotonic()-self.started)
             self.bar.setValue(percent)
-            self.status.setText(f"{percent}%     {received/1048576:.1f} / {self.release.size/1048576:.1f} MB"
-                                f"     ·     {rate:.1f} MB/s")
+            speed = f"{rate:.1f} MiB/s" if rate >= 1 else f"{rate*1024:.0f} KiB/s"
+            remaining = (self.release.size-received) / 1048576
+            eta = ""
+            if rate > 0 and time.monotonic()-self.started >= 3:
+                seconds = round(remaining / rate)
+                eta = f"  ·  约 {seconds//60} 分 {seconds%60} 秒" if seconds >= 60 else f"  ·  约 {seconds} 秒"
+            self.status.setText(f"{percent}%   {received/1048576:.1f} / {self.release.size/1048576:.1f} MiB"
+                                f"  ·  {speed}{eta}")
             return
         self.poll.stop()
         future, self.pending = self.pending, None

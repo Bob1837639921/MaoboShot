@@ -233,3 +233,51 @@ class ReleaseTests(TestCase):
         get.return_value.__enter__.return_value.iter_lines.return_value = events()
         listen(stop, notify)
         notify.assert_called_once_with()
+
+    @patch("core.updates.requests.get")
+    @patch("core.updates.requests.Session")
+    def test_parallel_resume_and_fallback(self, session, get):
+        from core.updates import Update, partial_path
+        from unittest.mock import MagicMock
+        data = b"abcdefgh"*1100000
+        update = Update("99.0.0","https://github.com/test",hashlib.sha256(data).hexdigest(),len(data))
+        partial = partial_path(update)
+        partial.parent.mkdir(parents=True)
+        partial.write_bytes(data[:117])
+        ranges = []
+
+        def response(url, headers, **kwargs):
+            reply = MagicMock()
+            reply.__enter__.return_value = reply
+            reply.url = url
+            start,end = map(int,headers["Range"][6:].split("-"))
+            ranges.append((start,end))
+            reply.status_code = 206
+            reply.headers = {"Content-Range":f"bytes {start}-{end}/{len(data)}"}
+            reply.iter_content.return_value = [data[start:end+1]]
+            return reply
+
+        session.return_value.get = get
+        get.side_effect = response
+        progress = []
+        self.assertEqual(download(update, progress.append).read_bytes(), data)
+        self.assertEqual(len(ranges),5)
+        self.assertEqual(min(ranges)[0],117)
+        self.assertEqual(progress[-2:], [len(data), -1])
+        self.assertEqual(progress[:-1], sorted(progress[:-1]))
+        get.side_effect = None
+        reply = get.return_value.__enter__.return_value
+        reply.status_code = 200
+        reply.url = update.url
+        reply.iter_content.return_value = [data]
+        self.assertEqual(download(update).read_bytes(),data)
+
+    def test_standalone_update_window_has_product_icon(self):
+        from PySide6.QtWidgets import QApplication
+        from ui.update_dialog import UpdateDialog
+        from ui.brand import app_icon
+        app = QApplication.instance() or QApplication([])
+        dialog = UpdateDialog(parse_release(self.data))
+        self.assertFalse(dialog.windowIcon().isNull())
+        self.assertEqual(dialog.windowIcon().pixmap(32).toImage(), app_icon().pixmap(32).toImage())
+        dialog.close()

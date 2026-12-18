@@ -429,6 +429,8 @@ class ScreenshotTranslationDialog(QDialog):
 
     def __init__(self):
         super().__init__()
+        from ui.brand import app_icon
+        self.setWindowIcon(app_icon())
         self.setWindowTitle("截图原位翻译 · ManboShot")
         self.setFont(QFont("Microsoft YaHei UI"))
         self.setWindowFlags(self.windowFlags() | Qt.WindowStaysOnTopHint | Qt.FramelessWindowHint)
@@ -956,6 +958,7 @@ class ScreenshotTranslationDialog(QDialog):
             return
         pin = QDialog(None, Qt.Window | Qt.WindowStaysOnTopHint)
         pin.setAttribute(Qt.WA_DeleteOnClose)
+        pin.setWindowIcon(self.windowIcon())
         pin.setWindowTitle("ManboShot · 已固定")
         pin.resize(self.canvas.size())
         canvas = ScreenshotCanvas(pin)
