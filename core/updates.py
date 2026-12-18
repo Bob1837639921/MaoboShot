@@ -148,11 +148,15 @@ def _range_download(update, partial, offset, progress, check_cancelled):
             with lock:
                 sessions.append(local.session)
         end = min(update.size, start + block) - 1
-        headers = {"Range": f"bytes={start}-{end}", "Accept-Encoding": "identity"}
+        data = bytearray()
         for attempt in range(3):
             check_cancelled()
             if stop.is_set():
                 return None
+            position = start + len(data)
+            if position == end + 1:
+                return data
+            headers = {"Range": f"bytes={position}-{end}", "Accept-Encoding": "identity"}
             try:
                 with local.session.get(local.url, headers=headers, stream=True, timeout=(8, 20)) as response:
                     if not response.url.startswith("https://"):
@@ -161,10 +165,9 @@ def _range_download(update, partial, offset, progress, check_cancelled):
                         return None
                     response.raise_for_status()
                     if (response.status_code != 206 or response.headers.get("Content-Range")
-                            != f"bytes {start}-{end}/{update.size}"):
+                            != f"bytes {position}-{end}/{update.size}"):
                         return None
                     local.url = response.url
-                    data = bytearray()
                     for chunk in response.iter_content(65536):
                         check_cancelled()
                         if stop.is_set():
@@ -174,7 +177,7 @@ def _range_download(update, partial, offset, progress, check_cancelled):
                         data.extend(chunk)
                         if progress:
                             with lock:
-                                received[start] = max(received.get(start, 0), len(data))
+                                received[start] = len(data)
                                 progress(initial + sum(received.values()))
                     if len(data) == end - start + 1:
                         return data

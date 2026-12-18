@@ -109,7 +109,10 @@ class UpdateDialog(QDialog):
         self.refresh_details()
         layout.addWidget(self.details)
         notes = QTextBrowser()
-        notes.setPlainText(update.notes.strip() or "此版本没有提供更新说明。")
+        import re
+        body = re.sub(r"^#{1,6} +", "", update.notes.strip(), flags=re.MULTILINE)
+        body = re.sub(r"^[-*] +", "• ", body, flags=re.MULTILINE)
+        notes.setPlainText(body.replace("**", "").replace("`", "") or "此版本没有提供更新说明。")
         layout.addWidget(notes, 1)
         self.bar = QProgressBar()
         self.bar.setFixedHeight(8)
@@ -167,6 +170,7 @@ class UpdateDialog(QDialog):
             return
         self.cancel = threading.Event()
         self.state = {"bytes": 0}
+        self.samples = []
         self.verifying = False
         self.pending = Future()
         self.started = time.monotonic()
@@ -198,7 +202,15 @@ class UpdateDialog(QDialog):
                 self.bar.setValue(100)
                 return
             percent = received * 100 // self.release.size
-            rate = (received-self.state.get("offset", 0)) / 1048576 / max(.1, time.monotonic()-self.started)
+            now = time.monotonic()
+            if "offset" not in self.state:
+                self.samples = []
+            if not self.samples or received < self.samples[-1][1]:
+                self.samples = [(now, received)]
+            if now - self.samples[-1][0] >= .5:
+                self.samples.append((now, received))
+            self.samples = self.samples[-30:]
+            rate = (received-self.samples[0][1]) / 1048576 / max(.1, now-self.samples[0][0])
             self.bar.setValue(percent)
             speed = f"{rate:.1f} MiB/s" if rate >= 1 else f"{rate*1024:.0f} KiB/s"
             remaining = (self.release.size-received) / 1048576

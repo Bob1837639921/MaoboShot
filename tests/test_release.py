@@ -254,14 +254,18 @@ class ReleaseTests(TestCase):
             ranges.append((start,end))
             reply.status_code = 206
             reply.headers = {"Content-Range":f"bytes {start}-{end}/{len(data)}"}
-            reply.iter_content.return_value = [data[start:end+1]]
+            if start == 117:
+                reply.iter_content.return_value = [data[start:start+32000]]
+            else:
+                reply.iter_content.return_value = [data[start:end+1]]
             return reply
 
         session.return_value.get = get
         get.side_effect = response
         progress = []
         self.assertEqual(download(update, progress.append).read_bytes(), data)
-        self.assertEqual(len(ranges),5)
+        self.assertEqual(len(ranges),6)
+        self.assertIn((32117, 117+2*1024*1024-1), ranges)
         self.assertEqual(min(ranges)[0],117)
         self.assertEqual(progress[-2:], [len(data), -1])
         self.assertEqual(progress[:-1], sorted(progress[:-1]))
