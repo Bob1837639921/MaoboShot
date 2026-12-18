@@ -24,8 +24,8 @@ ERROR_ALREADY_EXISTS = 183
 SINGLE_INSTANCE_MUTEX_NAME = "Local\\ManboShot_SingleInstance_Mutex"
 
 # 🛠️ Windows 底层工具箱
-user32 = ctypes.windll.user32
-kernel32 = ctypes.windll.kernel32
+user32 = ctypes.windll.user32 if sys.platform == "win32" else None
+kernel32 = ctypes.windll.kernel32 if sys.platform == "win32" else None
 _instance_mutex_handle = None
 
 

@@ -31,6 +31,10 @@ def _user_data_dir():
     override = os.getenv("MAOBOSHOT_DATA_DIR")
     if override:
         return Path(override)
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "MaoboShot"
+    if sys.platform != "win32":
+        return Path(os.getenv("XDG_CONFIG_HOME") or Path.home() / ".config") / "MaoboShot"
     base_dir = os.getenv("APPDATA") or os.getenv("LOCALAPPDATA")
     if base_dir:
         return Path(base_dir) / "MaoboShot"
@@ -45,19 +49,20 @@ elif (APP_DIR / "mpv").exists():
 else:
     TOOL_DIR = RESOURCE_DIR / "mpv"
 
-MPV_EXE = TOOL_DIR / "mpv.exe"
+MPV_EXE = TOOL_DIR / ("mpv.exe" if os.name == "nt" else "mpv")
 PIPER_DIR = TOOL_DIR  # 假设 piper 在同一个外部工具目录
-PIPER_EXE = PIPER_DIR / "piper.exe"
+PIPER_EXE = PIPER_DIR / ("piper.exe" if os.name == "nt" else "piper")
 PIPER_MODEL = PIPER_DIR / "zh_CN-huayan-medium.onnx"
 
 # --- 配置管理 (支持动态设置) ---
 USER_DATA_DIR = _user_data_dir()
 CONFIG_FILE = USER_DATA_DIR / "config.json"
 DEFAULT_CONFIG = {
+    "SCREENSHOT_TRANSLATOR": "google",
     "DOUBAO_API_KEY": os.getenv("DOUBAO_API_KEY", ""),
     "DOUBAO_MODEL_EP": os.getenv("DOUBAO_MODEL_EP", ""),
     "AI_BASE_URL": os.getenv("AI_BASE_URL", "https://ark.cn-beijing.volces.com/api/v3"),
-    "THEME": "light",
+    "THEME": "fluent",
     "USE_LOCAL_TTS": True,
     "AI_TTS_PROVIDER": "edge",
     "TTS_API_FORMAT": "speech",
@@ -84,6 +89,8 @@ _config_cache_key = None
 
 def _merge_config(data):
     merged = {**DEFAULT_CONFIG, **data}
+    if merged["SCREENSHOT_TRANSLATOR"] not in ("google", "ai"):
+        merged["SCREENSHOT_TRANSLATOR"] = "google"
     if data.get("AI_TTS_PROVIDER") == "xiaomi":
         legacy_defaults = {
             "API_KEY": "",
@@ -167,6 +174,7 @@ def save_app_config(data):
             stat = CONFIG_FILE.stat()
             _config_cache = merged
             _config_cache_key = (str(CONFIG_FILE), stat.st_mtime_ns, stat.st_size)
+        return True
     except Exception as e:
         logger.error(f"保存配置文件失败: {e}")
         if tmp_path and tmp_path.exists():
@@ -174,6 +182,7 @@ def save_app_config(data):
                 tmp_path.unlink()
             except Exception:
                 pass
+        return False
 
 HYBRID_THRESHOLD = 30  # 语音合成阈值
 

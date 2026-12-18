@@ -15,7 +15,7 @@ from urllib.parse import urljoin
 import requests
 from core.config import logger, MPV_EXE, PIPER_EXE, PIPER_DIR, HYBRID_THRESHOLD, load_app_config
 
-CREATE_NO_WINDOW = 0x08000000
+CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 _TTS_CACHE_MAX_ENTRIES = 24
 _TTS_CACHE_MAX_ITEM_BYTES = 2 * 1024 * 1024

@@ -692,7 +692,7 @@ class DesktopPetWindow(QWidget):
             self.sprite.set_frame_animations(frame_animations)
             self.setWindowTitle(f"ManboShot · {pack.name}")
 
-        self._apply_theme(config.get("THEME", "light"))
+        self._apply_theme(config.get("THEME"))
         self.set_state("idle")
 
         if initial:
@@ -725,7 +725,7 @@ class DesktopPetWindow(QWidget):
             QFrame#petBubble {{
                 background-color: {palette['surface']};
                 border: 1px solid {palette['border']};
-                border-radius: 8px;
+                border-radius: {palette['radius']}px;
             }}
             QLabel#petBubbleTitle {{
                 color: {palette['text']};
@@ -761,14 +761,14 @@ class DesktopPetWindow(QWidget):
                 background-color: {palette['surface_subtle']};
                 color: {palette['text']};
                 border: 1px solid {palette['border']};
-                border-radius: 6px;
+                border-radius: {min(14, palette['control'])}px;
                 padding: 6px 12px;
             }}
             QPushButton#petBubblePrimary {{
                 background-color: {palette['primary']};
                 color: white;
                 border: none;
-                border-radius: 6px;
+                border-radius: {min(14, palette['control'])}px;
                 padding: 7px 13px;
                 font-weight: 600;
             }}

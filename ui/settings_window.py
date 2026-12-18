@@ -1,7 +1,7 @@
 from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel, 
                                QLineEdit, QTextEdit, QPushButton, QMessageBox, QComboBox,
                                QListWidget, QListWidgetItem, QStackedWidget, QWidget, QFrame, QScrollArea,
-                               QKeySequenceEdit, QCheckBox, QSlider)
+                               QKeySequenceEdit, QCheckBox, QSlider, QToolButton, QButtonGroup, QSizePolicy)
 from PySide6.QtCore import QRectF, Qt, QSize
 from PySide6.QtGui import QColor, QIcon, QKeySequence, QPainter, QPainterPath, QPixmap
 from core.config import load_app_config, save_app_config, ICON_PATH
@@ -12,16 +12,14 @@ from ui.theme import (
     THEME_ORDER,
     normalize_theme,
     theme_palette,
-    theme_texture_path,
 )
 
 
 THEME_TOOLTIPS = {
-    "dark": "低亮度经典界面，适合夜间使用",
-    "light": "清爽明亮的经典界面",
-    "graphite": "深色等高线纹理与青蓝强调色",
-    "blueprint": "冰霜玻璃质感与蓝图纹理",
-    "signal": "深色电路纹理与青橙信号色",
+    "fluent": "蓝紫渐变、分层卡片和清晰的操作区",
+    "apple": "明亮留白、大号译文和细分隔线",
+    "raycast": "紧凑的深色布局，适合夜间使用",
+    "peach": "奶杏底色、莓粉按钮和圆润的卡片",
 }
 
 
@@ -57,7 +55,7 @@ class ClearArrowComboBox(QComboBox):
 class AudioOutputComboBox(ClearArrowComboBox):
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.addItem("跟随 Windows 默认设备", "")
+        self.addItem("跟随系统默认设备", "")
         self._devices = ()
 
     def refresh_devices(self, selected=None):
@@ -67,7 +65,7 @@ class AudioOutputComboBox(ClearArrowComboBox):
         if devices is not None:
             self._devices = tuple(dict.fromkeys(devices))
         self.clear()
-        self.addItem("跟随 Windows 默认设备", "")
+        self.addItem("跟随系统默认设备", "")
         for device in self._devices:
             self.addItem(device, device)
         if selected and self.findData(selected) < 0:
@@ -81,35 +79,24 @@ class AudioOutputComboBox(ClearArrowComboBox):
 
 def create_theme_preview(theme_name):
     palette = theme_palette(theme_name)
-    preview = QPixmap(52, 22)
+    preview = QPixmap(200, 100)
     preview.fill(Qt.transparent)
-
     painter = QPainter(preview)
-    painter.setRenderHint(QPainter.Antialiasing, True)
-    clip = QPainterPath()
-    clip.addRoundedRect(QRectF(0.5, 0.5, 51, 21), 4, 4)
-    painter.setClipPath(clip)
-
-    texture_path = theme_texture_path(theme_name)
-    if texture_path:
-        texture = QPixmap(str(texture_path)).scaled(
-            preview.size(), Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation
-        )
-        x = (preview.width() - texture.width()) // 2
-        y = (preview.height() - texture.height()) // 2
-        painter.drawPixmap(x, y, texture)
-    else:
-        painter.fillRect(preview.rect(), QColor(palette["surface"]))
-        painter.fillRect(0, 0, 18, 17, QColor(palette["surface_subtle"]))
-
-    accent_y = preview.height() - 5
-    painter.fillRect(0, accent_y, 18, 5, QColor(palette["primary"]))
-    painter.fillRect(18, accent_y, 17, 5, QColor(palette["ai_accent"]))
-    painter.fillRect(35, accent_y, 17, 5, QColor(palette["google_accent"]))
-    painter.setClipping(False)
+    painter.setRenderHint(QPainter.Antialiasing)
     painter.setPen(QColor(palette["border"]))
-    painter.drawRoundedRect(QRectF(0.5, 0.5, 51, 21), 4, 4)
+    painter.setBrush(QColor(palette["window_bg"]))
+    painter.drawRoundedRect(QRectF(1, 1, 198, 98), palette["radius"], palette["radius"])
+    painter.setPen(Qt.NoPen)
+    for key, x, y, w, h in [
+        ("surface_subtle" if theme_name == "apple" else "surface", 13, 12, 174, 29),
+        ("muted", 23, 23, 97, 5), ("primary", 145, 47, 41, 15),
+        ("ai_accent", 14, 53, 49, 5), ("text", 14, 72, 144, 6),
+    ]:
+        painter.setBrush(QColor(palette[key]))
+        r = min(h / 2, palette["control"])
+        painter.drawRoundedRect(QRectF(x, y, w, h), r, r)
     painter.end()
+    preview.setDevicePixelRatio(2)
     return preview
 
 
@@ -221,7 +208,7 @@ class SettingsWindow(QDialog):
             "连接兼容 OpenAI 格式的模型服务",
             "选择朗读引擎、服务商与声音风格",
             "管理桌面伙伴、结果气泡与角色资源",
-            "管理外观、快捷键与音频播放方式",
+            "点选主题即可预览，保存配置后应用到所有窗口。",
         ]
         if 0 <= index < len(titles):
             self.page_title.setText(titles[index])
@@ -231,8 +218,8 @@ class SettingsWindow(QDialog):
         card = QFrame()
         card.setProperty("class", "settings-card")
         card_layout = QVBoxLayout(card)
-        card_layout.setContentsMargins(20, 20, 20, 20)
-        card_layout.setSpacing(15)
+        card_layout.setContentsMargins(18, 16, 18, 16)
+        card_layout.setSpacing(10)
 
         header_layout = QVBoxLayout()
         header_layout.setSpacing(4)
@@ -262,7 +249,18 @@ class SettingsWindow(QDialog):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(20)
 
-        # Doubao Card
+        engine_row = QHBoxLayout()
+        engine_label = QLabel("截图翻译引擎")
+        engine_label.setProperty("class", "input-label")
+        self.screenshot_engine = ClearArrowComboBox()
+        self.screenshot_engine.addItem("Google 翻译", "google")
+        self.screenshot_engine.addItem("AI 翻译", "ai")
+        engine_label.setBuddy(self.screenshot_engine)
+        engine_row.addWidget(engine_label)
+        engine_row.addSpacing(12)
+        engine_row.addWidget(self.screenshot_engine, 1)
+        layout.addLayout(engine_row)
+
         v_layout = QVBoxLayout()
         v_layout.setSpacing(10)
 
@@ -293,7 +291,7 @@ class SettingsWindow(QDialog):
 
         card = self.create_card(
             "AI 大模型配置 (兼容 OpenAI 格式)", 
-            "填写配置以启用高级AI翻译。如果留空，系统将默认回退到基础的 Google 纯享翻译模式。", 
+            "截图选择 AI 时，仅将识别出的文字发送给下方模型。普通翻译沿用原设置。",
             v_layout
         )
         layout.addWidget(card)
@@ -391,9 +389,9 @@ class SettingsWindow(QDialog):
         g_layout.setSpacing(10)
 
         self.player_combo = ClearArrowComboBox()
-        self.player_combo.addItems(["pygame (默认/兼容性极佳)", "mpv (增强音质/需额外下载)"])
+        self.player_combo.addItems(["内置播放器（pygame）", "mpv（需单独安装）"])
         self.player_combo.currentIndexChanged.connect(self._on_player_changed)
-        p_lbl = QLabel("音频播放底层驱动")
+        p_lbl = QLabel("朗读播放器")
         p_lbl.setProperty("class", "input-label")
         g_layout.addWidget(p_lbl)
         g_layout.addWidget(self.player_combo)
@@ -409,26 +407,29 @@ class SettingsWindow(QDialog):
             lambda index: self.audio_output_combo.setEnabled(index == 0)
         )
 
-        self.theme_combo = ClearArrowComboBox()
-        self.theme_combo.setIconSize(QSize(52, 22))
-        self.theme_combo.setMinimumHeight(42)
-        for theme_name in THEME_ORDER:
-            self.theme_combo.addItem(
-                QIcon(create_theme_preview(theme_name)),
-                THEME_LABELS[theme_name],
-                theme_name,
-            )
-            item_index = self.theme_combo.count() - 1
-            self.theme_combo.setItemData(
-                item_index, THEME_TOOLTIPS[theme_name], Qt.ToolTipRole
-            )
-        self.theme_combo.currentIndexChanged.connect(self.apply_theme_from_combo)
-        t_lbl = QLabel("应用外观风格")
-        t_lbl.setProperty("class", "input-label")
-        g_layout.addWidget(t_lbl)
-        g_layout.addWidget(self.theme_combo)
+        self.theme_group = QButtonGroup(self)
+        choices = QHBoxLayout()
+        choices.setSpacing(8)
+        for index, name in enumerate(THEME_ORDER):
+            button = QToolButton()
+            button.setObjectName("themeChoice")
+            button.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
+            button.setIcon(QIcon(create_theme_preview(name)))
+            button.setIconSize(QSize(100, 50))
+            button.setText(THEME_LABELS[name])
+            button.setToolTip(THEME_TOOLTIPS[name])
+            button.setCheckable(True)
+            button.setCursor(Qt.PointingHandCursor)
+            button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            button.setFixedHeight(94)
+            self.theme_group.addButton(button, index)
+            choices.addWidget(button)
+        self.theme_group.idClicked.connect(self.preview_theme)
+        layout.addLayout(choices)
 
-        # 快捷键配置区域
+        from utils.desktop import WINDOWS
+        if not WINDOWS:
+            g_layout.addWidget(QLabel("快捷键仅在应用内生效，系统托盘菜单也可启动截图。"))
         self.hotkey_show_edit = QKeySequenceEdit()
         self.hotkey_show_edit.setToolTip("按键盘键组合设置唤醒热键")
         show_lbl = QLabel("唤醒主界面快捷键")
@@ -443,7 +444,7 @@ class SettingsWindow(QDialog):
         g_layout.addWidget(snip_lbl)
         g_layout.addWidget(self.hotkey_snip_edit)
 
-        card = self.create_card("通用与外观", "调整应用程序的基础行为和视觉体验。", g_layout)
+        card = self.create_card("朗读与快捷键", "", g_layout)
         layout.addWidget(card)
         layout.addStretch()
         return page
@@ -512,11 +513,12 @@ class SettingsWindow(QDialog):
             from core.config import MPV_EXE, TOOL_DIR
             if not MPV_EXE.exists():
                 QMessageBox.warning(self, "缺少 mpv", 
-                                    f"未检测到 mpv.exe。\n\n如需使用 mpv 播放器，请下载 Windows 版本的 mpv，并将解压后的 mpv.exe 放置在以下目录中：\n{TOOL_DIR}\n\n下载地址：https://mpv.io/installation/")
+                                    f"未检测到 {MPV_EXE.name}。\n\n如需使用 mpv 播放器，请下载对应系统的 mpv，并将 {MPV_EXE.name} 放置在以下目录中：\n{TOOL_DIR}\n\n下载地址：https://mpv.io/installation/")
                 self.player_combo.setCurrentIndex(0)
 
     def _load_current(self):
         config = load_app_config()
+        self.screenshot_engine.setCurrentIndex(1 if config.get("SCREENSHOT_TRANSLATOR") == "ai" else 0)
         self.key_input.setText(config.get("DOUBAO_API_KEY", ""))
         self.ep_input.setText(config.get("DOUBAO_MODEL_EP", ""))
         self.base_url_input.setText(config.get("AI_BASE_URL", "https://ark.cn-beijing.volces.com/api/v3"))
@@ -537,9 +539,8 @@ class SettingsWindow(QDialog):
         self.player_combo.setCurrentIndex(1 if player_engine == "mpv" else 0)
         self.audio_output_combo.refresh_devices(config.get("AUDIO_OUTPUT_DEVICE") or "")
             
-        theme = normalize_theme(config.get("THEME", "dark"))
-        theme_index = self.theme_combo.findData(theme)
-        self.theme_combo.setCurrentIndex(max(0, theme_index))
+        theme = normalize_theme(config.get("THEME"))
+        self.theme_group.button(THEME_ORDER.index(theme)).setChecked(True)
         
         # 加载快捷键
         show_hk = config.get("HOTKEY_SHOW", "Alt+Q")
@@ -554,10 +555,12 @@ class SettingsWindow(QDialog):
         self.pet_scale_slider.setValue(max(70, min(140, int(config.get("PET_SCALE", 100)))))
         
         # Apply theme immediately on load
-        self.apply_theme_from_combo(self.theme_combo.currentIndex())
+        self.preview_theme(self.theme_group.checkedId())
 
-    def apply_theme_from_combo(self, index):
-        theme_name = normalize_theme(self.theme_combo.itemData(index))
+    def preview_theme(self, index):
+        if self.isVisible():
+            self.theme_group.button(index).setFocus()
+        theme_name = THEME_ORDER[index]
         palette = theme_palette(theme_name)
         bg_main = palette["settings_bg"]
         bg_sidebar = palette["settings_sidebar"]
@@ -579,15 +582,10 @@ class SettingsWindow(QDialog):
         divider_col = palette["divider"]
         for combo in self.findChildren(ClearArrowComboBox):
             combo.set_arrow_color(text_desc)
-        texture_path = theme_texture_path(theme_name)
-        texture_rule = ""
-        if texture_path:
-            texture_rule = f"border-image: url('{texture_path.as_posix()}') 0 0 0 0 stretch stretch;"
-
+        radius = palette["control"]
         self.setStyleSheet(f"""
             QDialog {{
                 background-color: {bg_main};
-                {texture_rule}
                 color: {text_main};
                 font-family: 'Segoe UI', 'Microsoft YaHei';
             }}
@@ -598,7 +596,7 @@ class SettingsWindow(QDialog):
                 border-right: 1px solid {border_col};
             }}
             QLabel#sidebarBrand {{
-                color: #FFFFFF;
+                color: {text_main};
                 font-size: 16px;
                 font-weight: 700;
             }}
@@ -616,7 +614,7 @@ class SettingsWindow(QDialog):
                 color: {sidebar_text};
                 padding: 8px 12px;
                 margin: 3px 0;
-                border-radius: 6px;
+                border-radius: {min(radius, 11)}px;
                 font-size: 13px;
                 font-weight: 600;
             }}
@@ -629,6 +627,15 @@ class SettingsWindow(QDialog):
                 font-weight: 700;
             }}
             
+            QToolButton#themeChoice {{
+                background: {bg_card}; color: {text_main}; font-size: 12px;
+                border: 1px solid {border_col}; border-radius: {radius}px;
+            }}
+            QToolButton#themeChoice:hover {{ background: {list_hover}; }}
+            QToolButton#themeChoice:checked {{
+                background: {list_hover}; border: 2px solid {primary_bg}; font-weight: 600;
+            }}
+            QToolButton#themeChoice:focus:!checked {{ border: 1px dashed {text_desc}; }}
             /* Right Area */
             QWidget#rightWidget {{
                 background-color: {bg_main};
@@ -648,7 +655,7 @@ class SettingsWindow(QDialog):
             QFrame.settings-card {{
                 background-color: {bg_card};
                 border: 1px solid {border_col};
-                border-radius: 8px;
+                border-radius: {radius + 3}px;
             }}
             QLabel.card-title {{
                 color: {text_main};
@@ -661,9 +668,10 @@ class SettingsWindow(QDialog):
             }}
             QFrame.card-divider {{
                 background-color: {divider_col};
+                min-height: 1px;
                 max-height: 1px;
                 border: none;
-                margin: 5px 0;
+                margin: 0;
             }}
 
             /* Input styling */
@@ -676,7 +684,7 @@ class SettingsWindow(QDialog):
                 background-color: {input_bg};
                 color: {text_main};
                 border: 1px solid {input_border};
-                border-radius: 6px;
+                border-radius: {min(radius, 11)}px;
                 padding: 8px 12px;
                 font-size: 13px;
                 selection-background-color: {primary_bg};
@@ -688,8 +696,8 @@ class SettingsWindow(QDialog):
                 background-color: {btn_bg};
                 border: none;
                 border-left: 1px solid {input_border};
-                border-top-right-radius: 5px;
-                border-bottom-right-radius: 5px;
+                border-top-right-radius: {min(radius, 11) - 1}px;
+                border-bottom-right-radius: {min(radius, 11) - 1}px;
                 width: 38px;
             }}
             QCheckBox {{
@@ -727,7 +735,7 @@ class SettingsWindow(QDialog):
                 background-color: {bg_card};
                 color: {text_main};
                 border: 1px solid {input_border};
-                border-radius: 6px;
+                border-radius: {min(radius, 11)}px;
                 outline: none;
                 padding: 5px;
                 selection-background-color: {primary_bg};
@@ -743,7 +751,7 @@ class SettingsWindow(QDialog):
                 background-color: {btn_bg};
                 color: {btn_text};
                 border: 1px solid {input_border};
-                border-radius: 6px;
+                border-radius: {min(radius, 11)}px;
                 padding: 8px 20px;
                 font-size: 13px;
                 font-weight: 600;
@@ -779,10 +787,17 @@ class SettingsWindow(QDialog):
         """)
 
     def save_settings(self):
-        theme_val = normalize_theme(self.theme_combo.currentData())
+        engine = self.screenshot_engine.currentData()
+        if engine == "ai" and not (self.key_input.text().strip() and self.ep_input.text().strip()):
+            self.sidebar.setCurrentRow(0)
+            QMessageBox.warning(self, "截图翻译", "选择 AI 翻译前，请填写 API Key 和模型名称或接入点。")
+            (self.key_input if not self.key_input.text().strip() else self.ep_input).setFocus()
+            return
+        theme_val = THEME_ORDER[self.theme_group.checkedId()]
         use_local_tts_val = (self.tts_combo.currentIndex() == 1)
         ai_tts_provider = "custom" if self.ai_tts_provider_combo.currentIndex() == 1 else "edge"
         new_config = {
+            "SCREENSHOT_TRANSLATOR": engine,
             "DOUBAO_API_KEY": self.key_input.text().strip(),
             "DOUBAO_MODEL_EP": self.ep_input.text().strip(),
             "AI_BASE_URL": self.base_url_input.text().strip(),
@@ -806,6 +821,8 @@ class SettingsWindow(QDialog):
         }
         merged_config = load_app_config()
         merged_config.update(new_config)
-        save_app_config(merged_config)
+        if not save_app_config(merged_config):
+            QMessageBox.warning(self, "保存失败", "无法写入配置文件，请检查目录权限和磁盘空间。")
+            return
         QMessageBox.information(self, "成功", "设置已保存，立即生效！")
         self.accept()

@@ -4,20 +4,40 @@
 
 ## 配置边界
 
-真实用户配置只保存在：
+Windows 默认用户配置保存在：
 
 ```text
 %APPDATA%\MaoboShot\config.json
 ```
 
+macOS 使用 `~/Library/Application Support/MaoboShot/config.json`，Linux 使用
+`$XDG_CONFIG_HOME/MaoboShot/config.json`（默认 `~/.config/MaoboShot/config.json`）。
+三者均允许用 `MAOBOSHOT_DATA_DIR` 指定独立目录。
+
+## 桌面平台与性能验证
+
+源代码入口为 `python main.py`。Windows 的全局热键、双击复制和通知区域鼠标钩子由
+`utils/windows_desktop.py` 与 `utils/win_api.py` 提供。其他系统走 `utils/desktop.py`
+的 Qt 分支，启动显示主窗，使用标题栏截图按钮、应用内快捷键或托盘菜单。
+此分支没有全局双击复制和系统级快捷键。截图依赖 Qt 能否读取目标屏幕，
+需在 macOS 授予录屏权限，并在各 Linux 桌面实际检查抓屏能力。
+Windows 的打包和本地更新脚本不适用于其他系统。
+
+启动入口在 NumPy 导入前设置 OpenBLAS 默认线程数，保留用户已有环境变量。
+比较内存时分别记录工作集和私有提交量。AI SDK 在首次 AI 请求时加载，
+性能测试应分别记录托盘就绪、OCR 预热和首次 AI 返回时间。
+截图识别由 `core/ocr_engine.py` 处理，简单大字先按原尺寸识别，缺行或低置信度时再放大。
+更新 ONNX Runtime 时须重新验证打包后推理是否依赖独立的 `onnxruntime.dll`。
+
 仓库中的 `config.example.json` 只用于描述字段结构。程序不会读取项目根目录下的 `config.json`，也不应把真实密钥写入源码或构建目录。
 
 | 字段 | 说明 |
 | --- | --- |
+| `SCREENSHOT_TRANSLATOR` | 截图翻译引擎，默认 `google`，可选 `ai`。仅发送 OCR 文本，失败时不切换服务。 |
 | `DOUBAO_API_KEY` | AI 翻译 API Key；字段名为历史兼容保留，界面统一称为“AI 翻译” |
 | `DOUBAO_MODEL_EP` | OpenAI 兼容接口使用的模型名称或接入点 |
 | `AI_BASE_URL` | OpenAI 兼容接口地址 |
-| `THEME` | `light`、`dark`、`graphite`、`blueprint` 或 `signal` |
+| `THEME` | `fluent`（默认）、`apple`、`raycast` 或 `peach` |
 | `USE_LOCAL_TTS` | 是否优先使用本地 Piper TTS |
 | `AI_TTS_PROVIDER` | `edge` 或 `custom`，使用选定的在线服务 |
 | `TTS_API_FORMAT` | `speech` 调用 `/audio/speech`；`chat` 兼容旧的对话语音接口 |
@@ -75,7 +95,7 @@ git diff --check
 
 - AI/Google 加载、成功、部分失败与重试状态
 - OCR 识别中、无文字和识别成功状态
-- 五套可切换主题（经典深色、经典浅色、暗夜地形、冰霜蓝图、信号甲板）
+- 四套可切换主题（Fluent 云雾、Apple 极简、Raycast 夜幕、奶杏蜜桃）
 - 不同窗口宽度和多显示器缩放
 - 全局快捷键与托盘退出
 - 宠物拖动左右走路、闲置彩蛋、业务状态动作和禁用后保持隐藏

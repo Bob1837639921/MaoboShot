@@ -53,6 +53,11 @@ EXCLUDED_MODULES = (
 
 # 打包完成后可安全剔除的冗余动态库、资源与目录（相对于 _internal）
 PRUNABLE_INTERNAL_PATHS = (
+    # 固定版本的 Python 推理绑定自带运行时，不依赖独立的 C API DLL。
+    "onnxruntime/capi/onnxruntime.dll",
+    "onnxruntime/tools",
+    "onnxruntime/quantization",
+    "onnxruntime/transformers",
     "PySide6/opengl32sw.dll",
     "PySide6/Qt6Quick.dll",
     "PySide6/Qt6Qml.dll",

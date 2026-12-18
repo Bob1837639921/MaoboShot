@@ -119,6 +119,7 @@ class GoogleTranslateErrorPropagationTests(unittest.TestCase):
         self.assertEqual(result, "你好\n已有中文段落\nWorld")
 
 
+@unittest.skipUnless(win_api.kernel32 is not None, "Windows mutex")
 class SingleInstanceMutexTests(unittest.TestCase):
     def setUp(self):
         win_api._instance_mutex_handle = None

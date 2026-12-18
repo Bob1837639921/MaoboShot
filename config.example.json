@@ -1,8 +1,9 @@
 {
+    "SCREENSHOT_TRANSLATOR": "google",
     "DOUBAO_API_KEY": "",
     "DOUBAO_MODEL_EP": "",
     "AI_BASE_URL": "https://ark.cn-beijing.volces.com/api/v3",
-    "THEME": "light",
+    "THEME": "fluent",
     "USE_LOCAL_TTS": true,
     "AI_TTS_PROVIDER": "edge",
     "TTS_API_FORMAT": "speech",

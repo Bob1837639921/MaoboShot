@@ -9,7 +9,8 @@ from core.translator import (
     google_translate_text,
 )
 
-_DARK_THEMES = {"dark", "graphite", "signal"}
+from ui.theme import theme_palette
+
 _SELECTION_LOOKUP_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="sel-hl")
 
 # 仅在提取“长句降级单字”时过滤高频结构虚字；若主译文本身就是单字（如 and -> “和”），则允许正常匹配
@@ -367,9 +368,9 @@ class SelectionTranslationHelper(QObject):
             logger.error(f"选择高亮翻译出错: {e}")
 
     def _span_style(self) -> str:
-        is_dark = getattr(self.window, "theme", "dark") in _DARK_THEMES
-        bg_color = "rgba(250, 204, 21, 0.36)" if is_dark else "rgba(37, 99, 235, 0.18)"
-        text_color = "#ffffff" if is_dark else "#1d4ed8"
+        palette = theme_palette(getattr(self.window, "theme", "fluent"))
+        bg_color = palette["primary"]
+        text_color = "#ffffff"
         return (
             f"background-color: {bg_color}; color: {text_color}; "
             "font-weight: bold; border-radius: 3px; padding: 1px 3px;"

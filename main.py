@@ -1,9 +1,11 @@
 import sys
 import os
+# NumPy 在导入时初始化 OpenBLAS。图片转换无需大型矩阵线程池。
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication
 from core.config import logger, load_app_config
-from utils.win_api import (
+from utils.desktop import (
     acquire_single_instance_mutex,
     elevate_privileges,
     release_single_instance_mutex,
@@ -38,7 +40,11 @@ def main():
         config = load_app_config()
         show_str = config.get("HOTKEY_SHOW", "Alt+Q")
         snip_str = config.get("HOTKEY_SNIP", "Alt+E")
-        logger.info(f"ManboShot 助手已启动，隐藏在系统托盘。使用 {show_str} 唤醒，双击 Ctrl+C 划词，{snip_str} 截图。")
+        if sys.platform == "win32":
+            logger.info(f"ManboShot 助手已启动，隐藏在系统托盘。使用 {show_str} 唤醒，双击 Ctrl+C 划词，{snip_str} 截图。")
+        else:
+            window.handle_show_window(reset=True)
+            logger.info("ManboShot 已启动，使用应用菜单或窗口内快捷键操作。")
         sys.exit(app.exec())
     except Exception as e:
         logger.error(f"应用崩溃: {e}", exc_info=True)

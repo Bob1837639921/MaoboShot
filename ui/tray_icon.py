@@ -29,7 +29,7 @@ class ManboShotTrayIcon(QSystemTrayIcon):
         show_action.triggered.connect(lambda: self.window.handle_show_window(reset=True))
         
         snip_action = QAction(f"截图翻译 ({snip_str})", self)
-        snip_action.triggered.connect(self.window.start_snipping)
+        snip_action.triggered.connect(lambda: self.window.start_snipping(retry=True))
 
         pet_enabled = bool(config.get("PET_ENABLED", True))
         pet_action = QAction("隐藏桌面宠物" if pet_enabled else "显示桌面宠物", self)

@@ -3,10 +3,11 @@ from PySide6.QtWidgets import QWidget
 from PySide6.QtCore import Qt, Signal, QPoint, QRect
 from PySide6.QtGui import QPainter, QColor, QPen, QGuiApplication, QPixmap, QFont, QCursor, QImage
 
-from core.ocr_engine import get_ocr_engine, HAS_OCR
+from core.ocr_engine import HAS_OCR, recognize_screenshot
 from core.config import logger
-from core.ocr_regions import OCR_PADDING, screenshot_regions
-from utils.win_api import (
+from core.ocr_regions import restore_layout, screenshot_regions
+from utils.desktop import (
+    WINDOWS,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP,
     SnippingMouseHook, monitor_pixel_bounds,
 )
@@ -16,14 +17,13 @@ def qimage_to_bgr_array(qimage: QImage):
     """将 QImage 直接转换为连续的 BGR uint8 numpy 数组，省去 PNG 内存编解码与 PIL 中转开销。"""
     import numpy as np
 
-    converted = qimage.convertToFormat(QImage.Format.Format_RGBA8888)
+    converted = qimage.convertToFormat(QImage.Format.Format_BGR888)
     width = converted.width()
     height = converted.height()
     bytes_per_line = converted.bytesPerLine()
     ptr = converted.constBits()
     arr = np.frombuffer(ptr, dtype=np.uint8).reshape((height, bytes_per_line))
-    rgba = arr[:, : width * 4].reshape((height, width, 4))
-    return np.ascontiguousarray(rgba[:, :, [2, 1, 0]])
+    return arr[:, : width * 3].reshape((height, width, 3)).copy()
 
 
 def build_snipping_cursor(dpr: float = 1.0) -> QCursor:
@@ -115,6 +115,8 @@ class SnippingWidget(QWidget):
             self.show()
             self.raise_()
             self.activateWindow()
+            if not WINDOWS:
+                return
             try:
                 self._monitor_bounds = monitor_pixel_bounds(int(self.winId()))
                 self._pointer_session += 1
@@ -283,156 +285,18 @@ class SnippingWidget(QWidget):
         image = cropped.toImage()
         image.setDevicePixelRatio(1)
         self.ocr_started_signal.emit(capture_id, image)
-        bgr_arr = qimage_to_bgr_array(image)
 
         # Start OCR in background thread
         threading.Thread(
-            target=self._run_ocr_thread, args=(capture_id, bgr_arr, image), daemon=True
+            target=self._run_ocr_thread, args=(capture_id, image), daemon=True
         ).start()
 
     def _restore_layout(self, ocr_result):
-        if not ocr_result:
-            return ""
+        return restore_layout(ocr_result)
 
-        parsed_items = []
-        for item in ocr_result:
-            if not item or len(item) < 2:
-                continue
-            box = item[0]
-            if isinstance(item[1], (tuple, list)):
-                text = item[1][0]
-            else:
-                text = item[1]
-
-            if not text:
-                continue
-
-            xs = [pt[0] for pt in box]
-            ys = [pt[1] for pt in box]
-            x_min, x_max = min(xs), max(xs)
-            y_min, y_max = min(ys), max(ys)
-            y_center = (y_min + y_max) / 2.0
-            height = y_max - y_min
-
-            parsed_items.append({
-                'x_min': x_min,
-                'x_max': x_max,
-                'y_min': y_min,
-                'y_max': y_max,
-                'y_center': y_center,
-                'height': height,
-                'text': text,
-            })
-
-        if not parsed_items:
-            return ""
-
-        # 按 y_center 排序进行分行
-        parsed_items.sort(key=lambda item: item['y_center'])
-
-        lines = []
-        for item in parsed_items:
-            placed = False
-            for line in lines:
-                avg_y_center = sum(member['y_center'] for member in line) / len(line)
-                avg_height = sum(member['height'] for member in line) / len(line)
-
-                # 如果 Y 轴中心点差值在平均高度的 60% 以内，视作同一行
-                if abs(item['y_center'] - avg_y_center) < (avg_height * 0.6):
-                    line.append(item)
-                    placed = True
-                    break
-
-            if not placed:
-                lines.append([item])
-
-        # 按照平均 y_center 对行进行自上而下排序
-        lines.sort(key=lambda line: sum(member['y_center'] for member in line) / len(line))
-
-        formatted_lines = []
-        for line in lines:
-            # 同一行内自左向右排序
-            line.sort(key=lambda member: member['x_min'])
-
-            line_text = line[0]['text']
-            for i in range(1, len(line)):
-                prev_text = line_text
-                curr_text = line[i]['text']
-
-                prev_char = prev_text[-1] if prev_text else ''
-                curr_char = curr_text[0] if curr_text else ''
-
-                need_space = False
-                if prev_char and curr_char:
-                    # 如果前一个段落以西文字符结尾且当前段落以西文字符开头，增加空格
-                    if ord(prev_char) < 128 and ord(curr_char) < 128:
-                        if prev_char != ' ' and curr_char != ' ':
-                            need_space = True
-
-                if need_space:
-                    line_text += " " + curr_text
-                else:
-                    line_text += curr_text
-
-            formatted_lines.append(line_text)
-
-        return "\n".join(formatted_lines)
-
-    def _run_ocr_thread(self, capture_id, bgr_arr, image):
+    def _run_ocr_thread(self, capture_id, image):
         try:
-            import numpy as np
-
-            ocr = get_ocr_engine()
-            if not ocr:
-                logger.error("OCR 引擎尚未就绪或初始化失败。")
-                self.ocr_finished_signal.emit(capture_id, "", None, ())
-                return
-
-            # 兼容直接传入 PIL Image 或已转换好的 BGR numpy 数组
-            if not isinstance(bgr_arr, np.ndarray):
-                img_arr = np.array(bgr_arr)
-                if img_arr.ndim == 3 and img_arr.shape[2] == 3:
-                    img_arr = img_arr[:, :, ::-1]
-                elif img_arr.ndim == 3 and img_arr.shape[2] == 4:
-                    img_arr = img_arr[:, :, [2, 1, 0]]
-            else:
-                img_arr = bgr_arr
-
-            # 单个单词或贴边截图容易导致检测失败。使用边缘像素填充 20 像素，避免引入人造边界
-            if img_arr.ndim == 3:
-                img_arr = np.pad(
-                    img_arr,
-                    ((OCR_PADDING, OCR_PADDING), (OCR_PADDING, OCR_PADDING), (0, 0)),
-                    mode='edge',
-                )
-            elif img_arr.ndim == 2:
-                img_arr = np.pad(
-                    img_arr,
-                    ((OCR_PADDING, OCR_PADDING), (OCR_PADDING, OCR_PADDING)),
-                    mode='edge',
-                )
-
-            # 对中小尺寸截图进行 2x 双三次插值放大：
-            # RapidOCR 检测器会自动按 det_limit_side_len=960 缩放到最佳感受野避免漏行，
-            # 同时识别器从 2x 高清图中裁剪行图，大幅保留英文单词间空格与细小字符精度
-            pad_h, pad_w = img_arr.shape[:2]
-            ocr_scale = 1.0
-            if pad_h < 960 and pad_w < 1920:
-                try:
-                    import cv2
-                    img_arr = cv2.resize(img_arr, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
-                    ocr_scale = 2.0
-                except Exception:
-                    ocr_scale = 1.0
-
-            result, _ = ocr(img_arr)
-            if result and ocr_scale != 1.0:
-                scaled_result = []
-                for item in result:
-                    if item and len(item) >= 2:
-                        scaled_box = [[pt[0] / ocr_scale, pt[1] / ocr_scale] for pt in item[0]]
-                        scaled_result.append((scaled_box, *item[1:]))
-                result = scaled_result
+            result = recognize_screenshot(qimage_to_bgr_array(image), lambda: capture_id != self.capture_id)
             if result:
                 text = self._restore_layout(result)
                 regions = screenshot_regions(result, image.width(), image.height())

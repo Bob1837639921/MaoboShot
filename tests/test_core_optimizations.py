@@ -1,5 +1,6 @@
 import os
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -151,6 +152,151 @@ class UnifiedScreenshotLoadingDialogTests(unittest.TestCase):
         from PySide6.QtWidgets import QApplication
         cls._app = QApplication.instance() or QApplication([])
 
+    def test_stream_completion_shrinks_multiline_cards_after_long_translation(self):
+        from PySide6.QtTest import QTest
+        from ui.theme import THEME_ORDER
+        from ui.ui_main_window import apply_window_theme
+
+        class PreviewWindow(FloatingWindow):
+            def _init_hotkeys(self): pass
+            def _init_desktop_pet(self): pass
+            def setup_tray(self): pass
+
+        win = PreviewWindow()
+        try:
+            win.current_text_for_speech = "可以做一部分操作，具体边界如下"
+            ai = "Some operations can be performed, but not the kind of control that takes over the entire desktop.\n\nThe specific boundaries are as follows:"
+            google = "You can do some operations, but it is not the kind of control that takes over the entire desktop. The specific boundaries are as follows."
+            for theme in THEME_ORDER:
+                with self.subTest(theme=theme):
+                    win.theme = theme
+                    apply_window_theme(win, theme)
+                    win.show()
+                    win.update_translation(dict(doubao=ai * 15, google=google * 15))
+                    QTest.qWait(50)
+                    self.assertGreater(win.main_scroll.verticalScrollBar().maximum(), 0)
+                    win.update_translation(dict(doubao=ai[:30], google=google, doubao_loading=True))
+                    QTest.qWait(40)
+                    win.update_translation(dict(doubao=ai, google=google))
+                    QTest.qWait(60)
+                    self.assertEqual(win.main_scroll.verticalScrollBar().maximum(), 0)
+                    for label in (win.ai_result_lbl, win.google_result_lbl):
+                        needed = label.heightForWidth(label.width())
+                        self.assertGreaterEqual(label.height(), needed)
+                        self.assertLess(label.height() - needed, label.fontMetrics().height() * 2)
+        finally:
+            win.shutdown()
+            win.hide()
+
+    def test_preview_zoom_keeps_pointer_anchor_and_resets_between_captures(self):
+        from PySide6.QtCore import QPoint, QPointF, Qt
+        from PySide6.QtGui import QWheelEvent
+        from PySide6.QtTest import QTest
+        dlg = ScreenshotTranslationDialog()
+        try:
+            image = QImage(900, 500, QImage.Format.Format_RGB32)
+            image.fill(QColor("white"))
+            dlg.begin_capture(1, image)
+            self._app.processEvents()
+            canvas = dlg.canvas
+            pos = QPointF(canvas.rect().center()) + QPointF(60, 30)
+            before = canvas._image_rect()
+            wheel = QWheelEvent(pos, pos, QPoint(), QPoint(0, 120), Qt.NoButton,
+                                Qt.NoModifier, Qt.NoScrollPhase, False)
+            self._app.sendEvent(canvas, wheel)
+            after = canvas._image_rect()
+            self.assertGreater(after.width(), before.width())
+            self.assertAlmostEqual((pos.x()-before.left())/before.width(),
+                                   (pos.x()-after.left())/after.width())
+            QTest.mousePress(canvas, Qt.LeftButton, pos=pos.toPoint())
+            QTest.mouseMove(canvas, pos.toPoint() + QPoint(20, 0))
+            QTest.mouseRelease(canvas, Qt.LeftButton, pos=pos.toPoint() + QPoint(20, 0))
+            self.assertGreater(canvas._image_rect().left(), after.left())
+            QTest.mouseDClick(canvas, Qt.LeftButton)
+            self.assertEqual(canvas._image_rect(), before)
+            self._app.sendEvent(canvas, wheel)
+            dlg.close_button.click()
+            self.assertIsNone(canvas.original)
+            dlg.begin_capture(2, image)
+            self.assertEqual(canvas._image_rect(), before)
+        finally:
+            dlg.close()
+
+    @patch("ui.screenshot_translation.load_app_config", return_value={"SCREENSHOT_TRANSLATOR": "google"})
+    def test_full_button_reuses_results_even_when_opened_early(self, _config):
+        class TestWindow(FloatingWindow):
+            def _init_hotkeys(self):
+                pass
+
+            def setup_tray(self):
+                pass
+
+            def _init_desktop_pet(self):
+                pass
+
+        window = TestWindow()
+        preview = window._ensure_screenshot_preview()
+        requested = []
+        window.request_translation_signal.connect(requested.append)
+        sample = QImage(300, 140, QImage.Format.Format_RGB32)
+        sample.fill(QColor("white"))
+        regions = (OcrRegion("File", (10, 5, 60, 22)), OcrRegion("42", (100, 5, 40, 22)),
+                   OcrRegion("File", (10, 50, 60, 22)), OcrRegion("Edit", (10, 90, 60, 22)))
+        source = "File 42\nFile\nEdit"
+        try:
+            for capture_id, early in enumerate((False, True), 1):
+                window.show()
+                window.close_btn.setFocus()
+                window.close_btn.click()
+                self.assertIs(window.focusWidget(), window.close_btn)
+                preview.begin_capture(capture_id, sample)
+                with patch("ui.screenshot_translation.threading.Thread"):
+                    preview.start_region_translation(capture_id, regions, source)
+                job = preview._job
+                for index, value in [(2, "文件"), (1, "42"), (0, "文件")]:
+                    preview._apply_result(job, index, value)
+                if early:
+                    preview.full_button.click()
+                    self.assertTrue(window._last_results["google_loading"])
+                    self.assertIn("文件", window._last_results["google"])
+                preview._apply_result(job, 3, "编辑")
+                if not early:
+                    preview.full_button.click()
+                self.assertIs(window.focusWidget(), window.input_edit)
+                window._apply_worker_result({"google": "过期结果"})
+                self.assertEqual(window.input_edit.toPlainText(), source)
+                self.assertEqual(window._last_results["google"], "文件42\n文件\n编辑")
+                self.assertFalse(window._last_results["google_loading"])
+                self.assertTrue(window.google_copy_btn.isEnabled())
+                self.assertTrue(window.ai_card.isHidden())
+                self.assertEqual(requested, [])
+                self.assertIsNone(preview.canvas.original)
+        finally:
+            window.shutdown()
+            window.hide()
+
+    def test_partial_result_visible_and_late_result_ignored_after_close(self):
+        dlg = ScreenshotTranslationDialog()
+        sample = QImage(200, 90, QImage.Format.Format_RGB32)
+        sample.fill(QColor("white"))
+        try:
+            dlg.begin_capture(1, sample)
+            dlg.canvas.regions = (OcrRegion("File", (5, 5, 60, 20)), OcrRegion("Edit", (5, 35, 60, 20)))
+            job = dlg._job
+            dlg._apply_result(job, 1, "编辑")
+            self.assertEqual(dlg.canvas.results, {1: "编辑"})
+            self.assertFalse(dlg.canvas.overlay_text)
+            self.assertIn("1/2", dlg.status.text())
+            dlg.close()
+            self.assertIsNone(dlg.canvas.original)
+            self.assertIsNone(dlg.canvas.translated)
+            dlg.begin_capture(2, sample)
+            dlg._apply_result(job, 0, "文件")
+            self.assertEqual(dlg.canvas.results, {})
+            self.assertEqual(dlg._finished_count, 0)
+        finally:
+            dlg.close()
+
     def test_begin_capture_and_empty_ocr_and_completion_update_in_dialog_loading_state(self):
         dlg = ScreenshotTranslationDialog()
         try:
@@ -176,7 +322,7 @@ class UnifiedScreenshotLoadingDialogTests(unittest.TestCase):
                 # Apply emitted slot directly to verify final UI state deterministically
                 dlg._apply_result(dlg._job, 0, "设置")
                 self.assertEqual(dlg.status.text(), "翻译完成")
-                self.assertEqual(dlg.original_button.text(), "查看原图 (Space)")
+                self.assertTrue(dlg.translated_button.isChecked())
                 self.assertTrue(dlg.loading_bar.isHidden())
                 self.assertEqual(dlg.canvas.overlay_text, "")
                 self.assertTrue(dlg.full_button.isEnabled())
@@ -184,12 +330,12 @@ class UnifiedScreenshotLoadingDialogTests(unittest.TestCase):
                 # 切换原图时按钮文案与左侧状态应同步变化，切回时恢复
                 dlg.original_button.setChecked(True)
                 self.assertTrue(dlg.canvas.show_original)
-                self.assertEqual(dlg.original_button.text(), "查看译图 (Space)")
+                self.assertFalse(dlg.translated_button.isChecked())
                 self.assertIn("当前显示原图", dlg.status.text())
 
-                dlg.original_button.setChecked(False)
+                dlg.translated_button.click()
                 self.assertFalse(dlg.canvas.show_original)
-                self.assertEqual(dlg.original_button.text(), "查看原图 (Space)")
+                self.assertTrue(dlg.translated_button.isChecked())
                 self.assertEqual(dlg.status.text(), "翻译完成")
         finally:
             dlg.close()
@@ -198,18 +344,49 @@ class UnifiedScreenshotLoadingDialogTests(unittest.TestCase):
         fake_preview = Mock()
         win = SimpleNamespace(
             pet=Mock(),
-            hide=Mock(),
+            _dismiss_window=Mock(),
             _ensure_screenshot_preview=lambda: fake_preview,
         )
         sample = QImage(40, 20, QImage.Format.Format_ARGB32)
         FloatingWindow.handle_ocr_started(win, 3, sample)
 
-        win.hide.assert_called_once_with()
+        win._dismiss_window.assert_called_once_with()
         win.pet.set_state.assert_called_once_with("ocr")
         fake_preview.begin_capture.assert_called_once_with(3, sample)
 
 
 class ScreenshotBatchTranslationTests(unittest.TestCase):
+    @patch("ui.screenshot_translation.google_translate_text")
+    def test_slow_batch_does_not_block_other_regions(self, translate):
+        ready = threading.Event()
+        received = []
+        def request(query, target):
+            if query == "Last":
+                return "末尾"
+            if not ready.wait(2):
+                return ""
+            return query.replace("Item", "项目")
+
+        def publish(src, dst):
+            received.append((src, dst))
+            if src == "Last":
+                ready.set()
+
+        translate.side_effect = request
+        texts = [f"Item{i}" for i in range(20)] + ["Last"]
+        result = translate_texts_batched(texts, "zh-CN", on_result=publish)
+        self.assertEqual(received[0], ("Last", "末尾"))
+        self.assertEqual(result["Item0"], "项目0")
+        self.assertEqual(len(received), 21)
+        self.assertEqual(translate.call_count, 2)
+
+    @patch("ui.screenshot_translation.google_translate_text", return_value="[[1]] 文件")
+    def test_cancel_after_first_result_skips_missing_item(self, translate):
+        cancel = threading.Event()
+        result = translate_texts_batched(["File", "Edit"], "zh-CN", cancel, lambda *_: cancel.set())
+        self.assertEqual(result, {"File": "文件"})
+        self.assertEqual(translate.call_count, 1)
+
     def test_region_needs_translation_skips_numbers_symbols_and_target_language(self):
         self.assertFalse(_region_needs_translation("2026-12-04 14:00", "zh-CN"))
         self.assertFalse(_region_needs_translation("100%", "zh-CN"))
@@ -258,13 +435,39 @@ class ScreenshotBatchTranslationTests(unittest.TestCase):
 
 
 class ThemeHighlightAndTtsCacheTests(unittest.TestCase):
-    def test_selection_highlight_uses_dark_contrast_for_graphite_and_signal_themes(self):
-        helper = SelectionTranslationHelper.__new__(SelectionTranslationHelper)
-        helper.window = SimpleNamespace(theme="graphite")
-        self.assertIn("#ffffff", helper._span_style())
+    @patch("ui.settings_window.list_audio_output_devices", return_value=[])
+    @patch("ui.settings_window.QMessageBox.information")
+    def test_theme_preview_cancel_and_save(self, *_):
+        from PySide6.QtWidgets import QApplication
+        from ui.settings_window import SettingsWindow
+        from ui.theme import THEME_ORDER
+        app = QApplication.instance() or QApplication([])
+        self.addCleanup(app_config.invalidate_config_cache)
+        with tempfile.TemporaryDirectory() as folder, patch.object(app_config, "CONFIG_FILE", Path(folder) / "config.json"):
+            app_config.invalidate_config_cache()
+            app_config.save_app_config({"THEME": "blueprint", "SCREENSHOT_TRANSLATOR": "google"})
+            dialog = SettingsWindow()
+            self.assertEqual(dialog.theme_group.checkedId(), THEME_ORDER.index("fluent"))
+            dialog.theme_group.button(3).click()
+            dialog.reject()
+            self.assertEqual(app_config.load_app_config()["THEME"], "blueprint")
+            for index, name in enumerate(THEME_ORDER):
+                dialog = SettingsWindow()
+                dialog.theme_group.button(index).click()
+                dialog.save_settings()
+                app_config.invalidate_config_cache()
+                self.assertEqual(app_config.load_app_config()["THEME"], name)
+                self.assertEqual(app_config.load_app_config()["SCREENSHOT_TRANSLATOR"], "google")
+                self.assertEqual(SettingsWindow().theme_group.checkedId(), index)
 
-        helper.window = SimpleNamespace(theme="blueprint")
-        self.assertIn("#1d4ed8", helper._span_style())
+    def test_selection_highlight_follows_active_and_migrated_themes(self):
+        from ui.theme import THEME_ORDER, theme_palette, normalize_theme
+        helper = SelectionTranslationHelper.__new__(SelectionTranslationHelper)
+        for name in THEME_ORDER:
+            helper.window = SimpleNamespace(theme=name)
+            self.assertIn(theme_palette(name)["primary"], helper._span_style())
+        self.assertEqual(normalize_theme("graphite"), "raycast")
+        self.assertEqual(normalize_theme("blueprint"), "fluent")
 
     def test_tts_memory_cache_hits_and_evicts_oldest_entry(self):
         tts_engine.clear_tts_audio_cache()

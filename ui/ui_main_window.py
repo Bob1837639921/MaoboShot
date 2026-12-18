@@ -10,93 +10,33 @@ from PySide6.QtWidgets import (
     QTextEdit,
     QVBoxLayout,
 )
-from PySide6.QtCore import QEasingCurve, QPropertyAnimation, QRectF, QTimer, Qt
-from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtCore import QEasingCurve, QPropertyAnimation, Qt, QSize
+from PySide6.QtGui import QColor, QFont, QFontDatabase, QIcon, QPainter, QPalette, QPixmap
+from core.config import load_app_config
+from ui.theme import normalize_theme, theme_palette
 
-from ui.theme import normalize_theme, theme_palette, theme_texture_path
 
-
-class TexturedContainer(QFrame):
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self._texture = QPixmap()
-        self._scaled_texture = QPixmap()
-        self._texture_opacity = 0.0
-        self._theme_name = "dark"
-        self._accent = QColor("#3B82F6")
-        self._scan_phase = 0
-        self._scan_timer = QTimer(self)
-        self._scan_timer.setInterval(80)
-        self._scan_timer.timeout.connect(self._advance_scan)
-
-    def set_theme_visual(self, theme_name, texture_path, opacity, accent):
-        self._theme_name = normalize_theme(theme_name)
-        self._texture_opacity = float(opacity)
-        self._accent = QColor(accent)
-        self._texture = QPixmap(str(texture_path)) if texture_path else QPixmap()
-        self._refresh_scaled_texture()
-
-        if self._texture.isNull():
-            self._scan_timer.stop()
-            self._scan_phase = 0
-        elif self.isVisible() and not self._scan_timer.isActive():
-            self._scan_timer.start()
-        self.update()
-
-    def _refresh_scaled_texture(self):
-        if self._texture.isNull() or self.width() <= 0 or self.height() <= 0:
-            self._scaled_texture = QPixmap()
-            return
-        self._scaled_texture = self._texture.scaled(
-            self.size(),
-            Qt.KeepAspectRatioByExpanding,
-            Qt.SmoothTransformation,
-        )
-
-    def _advance_scan(self):
-        self._scan_phase = (self._scan_phase + 3) % max(1, self.height() + 80)
-        self.update()
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        self._refresh_scaled_texture()
-
-    def showEvent(self, event):
-        super().showEvent(event)
-        if not self._texture.isNull() and not self._scan_timer.isActive():
-            self._scan_timer.start()
-
-    def hideEvent(self, event):
-        self._scan_timer.stop()
-        super().hideEvent(event)
-
-    def paintEvent(self, event):
-        super().paintEvent(event)
-        if self._scaled_texture.isNull():
-            return
-
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing, True)
-        clip_path = QPainterPath()
-        clip_path.addRoundedRect(QRectF(self.rect().adjusted(1, 1, -1, -1)), 7, 7)
-        painter.setClipPath(clip_path)
-
-        x = (self.width() - self._scaled_texture.width()) // 2
-        y = (self.height() - self._scaled_texture.height()) // 2
-        painter.setOpacity(self._texture_opacity)
-        painter.drawPixmap(x, y, self._scaled_texture)
-
-        painter.setOpacity(1.0)
-        scan_y = self._scan_phase - 40
-        scan_color = QColor(self._accent)
-        scan_color.setAlpha(34 if self._theme_name != "blueprint" else 24)
-        painter.setPen(QPen(scan_color, 1))
-        painter.drawLine(14, scan_y, max(14, self.width() - 14), scan_y)
-
-        glow_color = QColor(self._accent)
-        glow_color.setAlpha(12)
-        painter.setPen(QPen(glow_color, 7))
-        painter.drawLine(20, scan_y, max(20, self.width() - 20), scan_y)
+def _tool_icon(button, glyph, label, color):
+    """Use native Windows symbols when present and readable text on other systems."""
+    button.setAccessibleName(label)
+    family = next((f for f in ("Segoe Fluent Icons", "Segoe MDL2 Assets")
+                   if f in QFontDatabase.families()), None)
+    if not family:
+        button.setText(label)
+        button.setFixedWidth(44)
+        return
+    pixmap = QPixmap(40, 40)
+    pixmap.fill(Qt.transparent)
+    painter = QPainter(pixmap)
+    font = QFont(family)
+    font.setPixelSize(30)
+    painter.setFont(font)
+    painter.setPen(QColor(color))
+    painter.drawText(pixmap.rect(), Qt.AlignCenter, glyph)
+    painter.end()
+    pixmap.setDevicePixelRatio(2)
+    button.setIcon(QIcon(pixmap))
+    button.setIconSize(QSize(20, 20))
 
 
 class Ui_FloatingWindow:
@@ -104,7 +44,7 @@ class Ui_FloatingWindow:
         window.main_layout = QVBoxLayout()
         window.main_layout.setContentsMargins(12, 12, 12, 12)
 
-        window.container = TexturedContainer()
+        window.container = QFrame()
         window.container.setObjectName("container")
 
         shadow = QGraphicsDropShadowEffect(window)
@@ -122,32 +62,45 @@ class Ui_FloatingWindow:
         window.header_layout.setContentsMargins(0, 0, 0, 2)
         window.header_layout.setSpacing(8)
 
-        window.brand_mark = QFrame()
+        window.brand_mark = QLabel("M")
+        window.brand_mark.setAlignment(Qt.AlignCenter)
         window.brand_mark.setObjectName("brandMark")
-        window.brand_mark.setFixedSize(4, 22)
+        window.brand_mark.setFixedSize(28, 28)
 
         window.title_label = QLabel("ManboShot")
-        window.status_label = QLabel("就绪")
+        window.status_label = QLabel()
         window.status_label.setObjectName("statusLabel")
 
-        window.settings_btn = QPushButton("⚙")
+        window.settings_btn = QPushButton()
         window.settings_btn.setObjectName("headerToolButton")
         window.settings_btn.setFixedSize(28, 28)
         window.settings_btn.setToolTip("设置")
         window.settings_btn.setCursor(Qt.PointingHandCursor)
         window.settings_btn.clicked.connect(window.show_settings)
 
-        window.close_btn = QPushButton("×")
+        window.close_btn = QPushButton()
         window.close_btn.setObjectName("closeButton")
         window.close_btn.setFixedSize(28, 28)
         window.close_btn.setToolTip("隐藏窗口")
         window.close_btn.setCursor(Qt.PointingHandCursor)
-        window.close_btn.clicked.connect(window.hide)
+        from utils.desktop import WINDOWS
+        if WINDOWS:
+            window.close_btn.clicked.connect(window.hide)
+        else:
+            from PySide6.QtWidgets import QApplication
+            window.close_btn.setToolTip("退出")
+            window.close_btn.clicked.connect(QApplication.quit)
 
+        window.snip_btn = QPushButton()
+        window.snip_btn.setFixedHeight(30)
+        window.snip_btn.setCursor(Qt.PointingHandCursor)
+        window.snip_btn.clicked.connect(window.start_snipping)
+        window.snip_btn.setEnabled(hasattr(window, "snipper"))
         window.header_layout.addWidget(window.brand_mark)
         window.header_layout.addWidget(window.title_label)
         window.header_layout.addStretch()
         window.header_layout.addWidget(window.status_label)
+        window.header_layout.addWidget(window.snip_btn)
         window.header_layout.addWidget(window.settings_btn)
         window.header_layout.addWidget(window.close_btn)
 
@@ -155,6 +108,7 @@ class Ui_FloatingWindow:
         window.input_edit.setObjectName("translationInput")
         window.input_edit.setPlaceholderText("输入或粘贴需要翻译的内容")
         window.input_edit.setAcceptRichText(False)
+        window.setFocusProxy(window.input_edit)
         window.input_edit.setMinimumHeight(72)
         window.input_edit.setMaximumHeight(120)
 
@@ -241,22 +195,17 @@ class Ui_FloatingWindow:
             header.setContentsMargins(0, 0, 0, 0)
             header.setSpacing(7)
 
-            dot = QLabel("●")
-            dot.setObjectName(f"{object_name}Dot")
-            dot.setFixedWidth(10)
-
             title_label = QLabel(title)
             title_label.setObjectName(f"{object_name}Title")
 
             copy_button = QPushButton("复制")
             copy_button.setObjectName("copyButton")
-            copy_button.setFixedSize(48, 26)
+            copy_button.setFixedSize(58, 28)
             copy_button.setToolTip(f"复制{title}结果")
             copy_button.setCursor(Qt.PointingHandCursor)
             copy_button.setEnabled(False)
             copy_button.clicked.connect(copy_callback)
 
-            header.addWidget(dot)
             header.addWidget(title_label)
             header.addStretch()
             header.addWidget(copy_button)
@@ -316,14 +265,14 @@ class Ui_FloatingWindow:
         window.content_layout.addLayout(window.toolbar_layout)
         window.content_layout.addWidget(window.ocr_panel)
         window.content_layout.addWidget(window.main_scroll)
-        window.content_layout.addWidget(window.play_btn)
+        window.toolbar_layout.insertWidget(2, window.play_btn)
 
         window.container.setLayout(window.content_layout)
         window.main_layout.addWidget(window.container)
         window.setLayout(window.main_layout)
 
         window.hide_results()
-        window.setFixedWidth(380)
+        window.setFixedWidth(540)
         window.adjustSize()
 
         window.fade_anim = QPropertyAnimation(window, b"windowOpacity")
@@ -346,18 +295,28 @@ def apply_window_theme(window, theme_name):
     primary_hover = palette["primary_hover"]
     primary_pressed = palette["primary_pressed"]
     ai_accent = palette["ai_accent"]
-    ai_surface = palette["ai_surface"]
     google_accent = palette["google_accent"]
-    google_surface = palette["google_surface"]
     danger = palette["danger"]
-    shadow_button = palette["shadow_button"]
-
-    window.container.set_theme_visual(
-        theme_name,
-        theme_texture_path(theme_name),
-        palette["texture_opacity"],
-        primary,
-    )
+    shadow_button = palette["active"]
+    radius, control = palette["radius"], palette["control"]
+    pad = palette["padding"]
+    compact = theme_name == "raycast"
+    minimal = theme_name == "apple"
+    peach = theme_name == "peach"
+    window.content_layout.setContentsMargins(pad, pad - 4, pad, pad)
+    window.content_layout.setSpacing(palette["gap"])
+    window.scroll_layout.setSpacing(0 if minimal or compact else 10)
+    window.input_edit.setFixedHeight({"fluent": 88, "apple": 92, "raycast": 68, "peach": 88}[theme_name])
+    window.translate_btn.setFixedSize(96 if not compact else 84, 36 if not compact else 32)
+    window.play_btn.setMaximumWidth(215)
+    window.brand_mark.setVisible(not minimal)
+    window.brand_mark.setFixedSize(30 if peach else 26, 30 if peach else 26)
+    window.snip_btn.setText("截图   " + (load_app_config().get("HOTKEY_SNIP") or ""))
+    window.snip_btn.setToolTip("截图翻译")
+    _tool_icon(window.settings_btn, "\ue713", "设置", muted)
+    _tool_icon(window.close_btn, "\ue8bb", window.close_btn.toolTip(), muted)
+    window.container.graphicsEffect().setColor(QColor(10, 16, 28, 125 if compact else 60))
+    window.container.graphicsEffect().setBlurRadius(22)
 
     window.html_vars = {
         "card_bg": surface_subtle,
@@ -372,71 +331,51 @@ def apply_window_theme(window, theme_name):
         "danger": danger,
     }
 
-    window.container.setStyleSheet(
-        f"""
-        QFrame#container {{
-            background-color: {window_bg};
-            border: 1px solid {border};
-            border-radius: 8px;
-        }}
-        """
-    )
-
+    background = {
+        "fluent": "qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #E4F1FF,stop:0.54 #F0F5FC,stop:1 #E9E8FC)",
+        "peach": "qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #FFF2DF,stop:1 #FFE9EC)",
+    }.get(theme_name, window_bg)
+    window.container.setStyleSheet(f"""
+        QFrame#container {{ background: {background}; border: 1px solid {border}; border-radius: {radius}px; }}
+        QLabel {{ background: transparent; border: none; color: {text}; }}
+        QPushButton {{ font-family: 'Segoe UI', 'Microsoft YaHei UI'; }}
+        QToolTip {{ background: {surface}; color: {text}; border: 1px solid {border}; padding: 5px; }}
+    """)
     window.brand_mark.setStyleSheet(
-        f"background-color: {primary}; border: none; border-radius: 2px;"
+        f"color: white; background: {primary}; border-radius: {15 if peach else 7}px;"
+        "font: bold 16px 'Segoe UI';"
     )
     window.title_label.setStyleSheet(
-        f"color: {text}; font-family: 'Segoe UI', 'Microsoft YaHei'; "
-        "font-size: 14px; font-weight: 700;"
+        f"color: {text}; font-family: 'Segoe UI'; font-size: {18 if minimal else 16}px; font-weight: 700;"
     )
-    window.status_label.setStyleSheet(
-        f"color: {muted}; background: {surface_subtle}; border: 1px solid {border}; "
-        "border-radius: 6px; padding: 3px 7px; font-size: 11px;"
-    )
-
-    window.settings_btn.setStyleSheet(
-        f"""
-        QPushButton {{
-            background: transparent; color: {muted}; border: none;
-            border-radius: 6px; font-size: 15px;
-        }}
-        QPushButton:hover {{ background: {surface_subtle}; color: {text}; }}
-        """
-    )
-    window.close_btn.setStyleSheet(
-        f"""
-        QPushButton {{
-            background: transparent; color: {muted}; border: none;
-            border-radius: 6px; font-size: 19px; padding-bottom: 2px;
-        }}
-        QPushButton:hover {{ background: {surface_subtle}; color: {danger}; }}
-        """
-    )
-
-    window.input_edit.setStyleSheet(
-        f"""
-        QTextEdit#translationInput {{
-            background-color: {surface}; color: {text}; border: 1px solid {border};
-            border-radius: 8px; font-family: 'Segoe UI', 'Microsoft YaHei';
-            font-size: 15px; padding: 11px; selection-background-color: {primary};
-        }}
-        QTextEdit#translationInput:focus {{ border: 2px solid {primary}; padding: 10px; }}
-        """
-    )
-    window.mode_label.setStyleSheet(
-        f"color: {muted}; font-family: 'Segoe UI', 'Microsoft YaHei'; font-size: 11px;"
-    )
-    window.translate_btn.setStyleSheet(
-        f"""
-        QPushButton#translateButton {{
-            background-color: {primary}; color: white; border: none;
-            border-radius: 7px; font-family: 'Segoe UI', 'Microsoft YaHei';
-            font-size: 13px; font-weight: 700;
-        }}
-        QPushButton#translateButton:hover {{ background-color: {primary_hover}; }}
-        QPushButton#translateButton:pressed {{ background-color: {primary_pressed}; }}
-        """
-    )
+    window.status_label.setStyleSheet(f"color: {muted}; font-size: 12px;")
+    tool_style = f"""
+        QPushButton {{ border: 0; color: {muted}; background: transparent; border-radius: {min(control, 13)}px;
+                       padding: 0 5px; font-size: 12px; }}
+        QPushButton:hover {{ background: {shadow_button}; color: {text}; }}
+        QPushButton:focus {{ border: 1px solid {primary}; }}
+    """
+    for button in (window.settings_btn, window.close_btn, window.snip_btn, window.play_btn):
+        button.setStyleSheet(tool_style)
+    window.snip_btn.setStyleSheet(tool_style + f"QPushButton {{ background: {surface}; padding: 0 10px; }}")
+    field = surface_subtle if minimal else surface
+    window.input_edit.setStyleSheet(f"""
+        QTextEdit {{ background: {field}; color: {text}; border: 1px solid {field if minimal else border};
+            border-radius: {control}px; font-family: 'Segoe UI', 'Microsoft YaHei UI';
+            font-size: {palette['size']}px; padding: {7 if compact else 10}px;
+            selection-background-color: {primary}; selection-color: white; }}
+        QTextEdit:focus {{ border-color: {primary}; }}
+    """)
+    field_palette = window.input_edit.palette()
+    field_palette.setColor(QPalette.PlaceholderText, QColor(muted))
+    window.input_edit.setPalette(field_palette)
+    window.mode_label.setStyleSheet(f"color: {muted}; font-size: 12px;")
+    window.translate_btn.setStyleSheet(f"""
+        QPushButton {{ background: {primary}; color: white; border: 0; border-radius: {control}px;
+            font-size: 14px; font-weight: 600; }}
+        QPushButton:hover {{ background: {primary_hover}; }}
+        QPushButton:pressed {{ background: {primary_pressed}; }}
+    """)
 
     window.ocr_panel.setStyleSheet(
         f"QFrame#ocrPanel {{ background: {surface}; border: 1px solid {border}; border-radius: 8px; }}"
@@ -464,41 +403,27 @@ def apply_window_theme(window, theme_name):
         """
     )
 
-    window.ai_card.setStyleSheet(
-        f"QFrame#aiCard {{ background: {ai_surface}; border: 1px solid {border}; border-radius: 8px; }}"
-    )
-    window.google_card.setStyleSheet(
-        f"QFrame#googleCard {{ background: {google_surface}; border: 1px solid {border}; border-radius: 8px; }}"
-    )
-    window.ai_card.findChild(QLabel, "aiCardDot").setStyleSheet(
-        f"color: {ai_accent}; font-size: 9px;"
-    )
-    window.google_card.findChild(QLabel, "googleCardDot").setStyleSheet(
-        f"color: {google_accent}; font-size: 9px;"
-    )
-    window.ai_title_lbl.setStyleSheet(
-        f"color: {ai_accent}; font-family: 'Segoe UI', 'Microsoft YaHei'; font-size: 12px; font-weight: 700;"
-    )
-    window.google_title_lbl.setStyleSheet(
-        f"color: {google_accent}; font-family: 'Segoe UI', 'Microsoft YaHei'; font-size: 12px; font-weight: 700;"
-    )
-    result_style = (
-        f"QLabel#resultText {{ color: {text}; background: transparent; border: none; "
-        "font-family: 'Segoe UI', 'Microsoft YaHei'; font-size: 14px; padding: 1px; }}"
-    )
-    window.ai_result_lbl.setStyleSheet(result_style)
-    window.google_result_lbl.setStyleSheet(result_style)
-
-    copy_style = f"""
-        QPushButton#copyButton {{
-            background: transparent; color: {muted}; border: 1px solid {border};
-            border-radius: 5px; font-size: 11px; font-weight: 600;
-        }}
-        QPushButton#copyButton:hover {{ background: {surface}; color: {text}; }}
-        QPushButton#copyButton:disabled {{ color: {border}; background: transparent; }}
-    """
-    window.ai_copy_btn.setStyleSheet(copy_style)
-    window.google_copy_btn.setStyleSheet(copy_style)
+    for card, title, result, copy, accent in (
+        (window.ai_card, window.ai_title_lbl, window.ai_result_lbl, window.ai_copy_btn, ai_accent),
+        (window.google_card, window.google_title_lbl, window.google_result_lbl, window.google_copy_btn, google_accent),
+    ):
+        if minimal or compact:
+            frame = f"background: transparent; border: none; border-top: 1px solid {border};"
+            margins = (2, 9, 2, 10) if compact else (1, 12, 1, 14)
+        else:
+            fill = surface if not peach or card is window.ai_card else "#FFF9EF"
+            frame = f"background: {fill}; border: 1px solid {border}; border-radius: {control + 3}px;"
+            margins = (15, 8, 14, 14)
+        card.setStyleSheet(f"QFrame#{card.objectName()} {{ {frame} }}")
+        card.layout().setContentsMargins(*margins)
+        card.layout().setSpacing(4 if compact else 6)
+        title.setStyleSheet(f"color: {accent}; font-size: 13px; font-weight: 600;")
+        result.setStyleSheet(
+            f"color: {text}; background: transparent; border: none; font-family: 'Segoe UI', 'Microsoft YaHei UI';"
+            f"font-size: {palette['size'] + int(minimal and card is window.ai_card)}px;"
+            f"selection-background-color: {primary}; selection-color: white;"
+        )
+        copy.setStyleSheet(tool_style + f"QPushButton:disabled {{ color: {muted}; }}")
     window.ai_retry_btn.setStyleSheet(
         f"""
         QPushButton#retryButton {{
@@ -518,16 +443,5 @@ def apply_window_theme(window, theme_name):
         QScrollBar::handle:vertical {{ background: {border}; min-height: 24px; border-radius: 3px; }}
         QScrollBar::handle:vertical:hover {{ background: {muted}; }}
         QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ border: none; background: none; }}
-        """
-    )
-
-    window.play_btn.setStyleSheet(
-        f"""
-        QPushButton#playButton {{
-            background: {surface_subtle}; color: {text}; border: 1px solid {border};
-            border-radius: 7px; font-family: 'Segoe UI', 'Microsoft YaHei';
-            font-size: 12px; font-weight: 600;
-        }}
-        QPushButton#playButton:hover {{ background: {surface}; border-color: {muted}; }}
         """
     )

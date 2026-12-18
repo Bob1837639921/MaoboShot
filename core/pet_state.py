@@ -30,7 +30,9 @@ def resolve_translation_state(results: dict) -> PetTranslationState:
         )
 
     if ai_ok or google_ok:
-        has_failure = bool(ai_error) or (ai_enabled and not ai_ok) or not google_ok
+        has_failure = bool(ai_error or results.get("untranslated")) or (ai_enabled and not ai_ok) or (
+            results.get("google_enabled", True) and not google_ok
+        )
         return PetTranslationState(
             state="partial_error" if has_failure else "success",
             result_text=result_text,
