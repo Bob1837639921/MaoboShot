@@ -628,7 +628,11 @@ class FloatingWindow(QWidget, Ui_FloatingWindow):
             self.mini.fit()
             (self.mini.body if self.mini.editing else self.mini).setFocus(Qt.OtherFocusReason)
         elif not self.main_scroll.isHidden():
-            self._layout_settle_timer.start()
+            # Reuse the settled layout on the same screen. A new result, theme or
+            # different work area still needs a fresh height calculation.
+            screen = QGuiApplication.screenAt(self.pos()) or QGuiApplication.primaryScreen()
+            if getattr(self, "_result_work_area", None) != screen.availableGeometry():
+                self._layout_settle_timer.start()
         elif self.input_edit.isVisible():
             self.input_edit.setFocus(Qt.ShortcutFocusReason)
 
@@ -758,13 +762,13 @@ class FloatingWindow(QWidget, Ui_FloatingWindow):
         self.selection_helper.refresh()
         
         self._update_window_width()
-        self._fit_result_height()
-        self.adjustSize()
+        self._settle_window_layout()
         self._layout_settle_timer.start()
 
     def _fit_result_height(self):
         screen = QGuiApplication.screenAt(self.pos()) or QGuiApplication.primaryScreen()
         screen_geometry = screen.availableGeometry()
+        self._result_work_area = screen_geometry
         self.layout().activate()
         # 状态标签清空或窗口尚未显示时，Qt 的布局几何可能暂时为空。
         # 从已固定的窗口宽度扣除各层边距，避免按 1px 宽度估算多行文本。

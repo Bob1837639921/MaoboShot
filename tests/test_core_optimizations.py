@@ -570,7 +570,7 @@ class SettingsInteractionTests(unittest.TestCase):
     @patch("ui.main_window.load_app_config", return_value={"DISPLAY_MODE": "standard"})
     def test_minimized_settings_does_not_lock_main_or_lose_edits(self, *_):
         from PySide6.QtCore import Qt
-        from PySide6.QtTest import QTest
+        from PySide6.QtTest import QTest, QSignalSpy
         from PySide6.QtWidgets import QSystemTrayIcon
         from ui.tray_icon import ManboShotTrayIcon
         from utils import windows_desktop
@@ -589,8 +589,9 @@ class SettingsInteractionTests(unittest.TestCase):
         win.input_edit.setPlainText(source)
         win.current_text_for_speech = win._last_translated_text = source
         result = dict(doubao="首次公开募股后交易开局不顺。" * 5, google="上市后交易开局不利。" * 6)
+        settled = QSignalSpy(win._layout_settle_timer.timeout)
         win.update_translation(result)
-        QTest.qWait(80)
+        self.assertTrue(settled.count() or settled.wait(2000))
         height = win.height()
 
         def assert_translation_intact():

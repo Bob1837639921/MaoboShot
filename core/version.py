@@ -1,2 +1,2 @@
-VERSION = "1.5.0"
+VERSION = "1.5.1"
 REPOSITORY = "Bob1837639921/MaoboShot"
