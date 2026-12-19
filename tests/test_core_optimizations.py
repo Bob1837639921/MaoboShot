@@ -39,6 +39,37 @@ class ConfigResilienceTests(unittest.TestCase):
 
 
 class TranslatorOptimizationTests(unittest.TestCase):
+    def test_fixed_targets_and_invalid_config(self):
+        for target in app_config.TRANSLATION_LANGUAGES:
+            if target != "auto":
+                config = {"TRANSLATION_TARGET": target}
+                for source in ("中文", "Hello", "こんにちは"):
+                    self.assertEqual(translator.choose_translation_target(source, config), target)
+        self.assertEqual(app_config._merge_config({"TRANSLATION_TARGET": []})["TRANSLATION_TARGET"], "auto")
+        self.assertEqual(translator.choose_translation_target("明日は晴れです", {}), "zh-CN")
+        self.assertTrue(_region_needs_translation("Bonjour le monde", "en", automatic=False))
+        self.assertTrue(_region_needs_translation("مرحبا", "ja"))
+        self.assertFalse(_region_needs_translation("123.45", "ja"))
+
+    @patch.object(translator, "load_app_config", return_value={"TRANSLATION_TARGET": "ja"})
+    @patch.object(translator, "google_translate_text", return_value="こんにちは")
+    def test_ai_and_google_use_selected_language(self, google, _):
+        worker = translator.TranslatorWorker()
+        self.addCleanup(worker.stop)
+        worker.db_client = MagicMock()
+        create = worker.db_client.chat.completions.create
+        create.return_value = [SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="こんにちは"))])]
+        results = []
+        worker.finished_signal.connect(results.append)
+        with patch.object(worker.executor, "submit", side_effect=lambda fn: fn()):
+            worker.do_work("Bonjour le monde")
+        google.assert_called_once_with("Bonjour le monde", "ja")
+        self.assertIn("日语", create.call_args.kwargs["messages"][0]["content"])
+        self.assertEqual(results[-1]["target"], "ja")
+        create.return_value = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content='{"1":"こんにちは"}'))])
+        translator.translate_screenshot_batch(worker.db_client, "test", ["Hello"], "ja")
+        self.assertIn("日语", create.call_args.kwargs["messages"][0]["content"])
+
     def setUp(self):
         translator.google_translate_text.cache_clear()
         translator.reset_google_endpoint_preference()
@@ -51,6 +82,31 @@ class TranslatorOptimizationTests(unittest.TestCase):
         translator._record_working_google_endpoint(1)
         ordered = translator._ordered_google_endpoints()
         self.assertEqual([idx for idx, _ in ordered], [1, 0, 2])
+
+    @patch.object(translator, "safe_google_translate", return_value="Google 完整译文")
+    def test_text_translation_streams_while_google_completes(self, _):
+        worker = translator.TranslatorWorker()
+        self.addCleanup(worker.stop)
+        worker.db_client = MagicMock()
+        jobs, snapshots = [], []
+        worker.finished_signal.connect(snapshots.append)
+
+        def stream():
+            for i, part in enumerate(("第一段", "\n", "第二段")):
+                yield SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content=part))])
+                if i == 0:
+                    jobs[1]()  # Google finishes while the AI stream is still open.
+
+        worker.db_client.chat.completions.create.return_value = stream()
+        with patch.object(worker.executor, "submit", side_effect=jobs.append):
+            worker.do_work("First paragraph.\nSecond paragraph.")
+            jobs[0]()
+        self.assertEqual(snapshots[1]["doubao"], "第一段")
+        self.assertTrue(snapshots[1]["doubao_loading"])
+        self.assertEqual(snapshots[2]["google"], "Google 完整译文")
+        self.assertFalse(snapshots[2]["google_loading"])
+        self.assertEqual(snapshots[-1]["doubao"], "第一段\n第二段")
+        self.assertFalse(snapshots[-1]["doubao_loading"])
 
     def test_superseded_ai_stream_closes_underlying_http_response(self):
         worker = translator.TranslatorWorker.__new__(translator.TranslatorWorker)
@@ -152,7 +208,8 @@ class UnifiedScreenshotLoadingDialogTests(unittest.TestCase):
         from PySide6.QtWidgets import QApplication
         cls._app = QApplication.instance() or QApplication([])
 
-    def test_stream_completion_shrinks_multiline_cards_after_long_translation(self):
+    @patch("ui.main_window.load_app_config", return_value={"DISPLAY_MODE": "standard"})
+    def test_stream_completion_shrinks_multiline_cards_after_long_translation(self, _):
         from PySide6.QtTest import QTest
         from ui.theme import THEME_ORDER
         from ui.ui_main_window import apply_window_theme
@@ -188,7 +245,8 @@ class UnifiedScreenshotLoadingDialogTests(unittest.TestCase):
             win.shutdown()
             win.hide()
 
-    def test_folding_releases_window_height(self):
+    @patch("ui.main_window.load_app_config", return_value={"DISPLAY_MODE": "standard"})
+    def test_folding_releases_window_height(self, _):
         from PySide6.QtTest import QTest
         from PySide6.QtWidgets import QPushButton
 
@@ -204,12 +262,18 @@ class UnifiedScreenshotLoadingDialogTests(unittest.TestCase):
             win.update_translation(dict(doubao="这里是第一行。\n这里是第二行。", google="示例"))
             QTest.qWait(80)
             before = win.height()
+            input_pos = win.input_edit.pos()
             button = win.ai_card.findChild(QPushButton, "foldButton")
             button.click()
+            folded = win.height()
+            self.assertLess(folded, before)
+            self.assertEqual(win.input_edit.pos(), input_pos)
             QTest.qWait(80)
             self.assertTrue(win.ai_result_lbl.isHidden())
-            self.assertLess(win.height(), before)
+            self.assertEqual(win.height(), folded)
             button.click()
+            self.assertEqual(win.height(), before)
+            self.assertEqual(win.input_edit.pos(), input_pos)
             QTest.qWait(80)
             self.assertFalse(win.ai_result_lbl.isHidden())
             self.assertEqual(win.height(), before)
@@ -252,7 +316,8 @@ class UnifiedScreenshotLoadingDialogTests(unittest.TestCase):
             dlg.close()
 
     @patch("ui.screenshot_translation.load_app_config", return_value={"SCREENSHOT_TRANSLATOR": "google"})
-    def test_full_button_reuses_results_even_when_opened_early(self, _config):
+    @patch("ui.main_window.load_app_config", return_value={"DISPLAY_MODE": "standard"})
+    def test_full_button_reuses_results_even_when_opened_early(self, *_):
         class TestWindow(FloatingWindow):
             def _init_hotkeys(self):
                 pass
@@ -304,22 +369,33 @@ class UnifiedScreenshotLoadingDialogTests(unittest.TestCase):
             window.shutdown()
             window.hide()
 
-    def test_partial_result_visible_and_late_result_ignored_after_close(self):
+    @patch("ui.screenshot_translation.load_app_config", return_value={"SCREENSHOT_TRANSLATOR": "google"})
+    @patch("ui.screenshot_translation.threading.Thread")
+    def test_google_waits_for_layout_and_ignores_late_results_after_close(self, *_):
         dlg = ScreenshotTranslationDialog()
         sample = QImage(200, 90, QImage.Format.Format_RGB32)
         sample.fill(QColor("white"))
         try:
-            dlg.begin_capture(1, sample)
-            dlg.canvas.regions = (OcrRegion("File", (5, 5, 60, 20)), OcrRegion("Edit", (5, 35, 60, 20)))
+            regions = (OcrRegion("File", (5, 5, 60, 20)), OcrRegion("Edit", (5, 35, 60, 20)))
+            dlg.show_capture(sample, regions, "File Edit")
+            dlg._apply_result(dlg._job, 1, "编辑")
+            self._app.processEvents()
+            self.assertTrue(dlg.canvas.loading)
+            self.assertEqual(dlg.canvas.translated, sample)
+            self.assertFalse(dlg.canvas.results)
+            self.assertFalse(dlg.canvas.drawn_rects)
+            self.assertIn("1/2", dlg.status.text())
+            dlg._apply_result(dlg._job, 0, "文件")
+            self.assertFalse(dlg.canvas.loading)
+            self.assertNotEqual(dlg.canvas.translated, sample)
+            self.assertEqual(dlg.canvas.results, {0: "文件", 1: "编辑"})
+            dlg.show_capture(sample, regions, "File Edit")
             job = dlg._job
             dlg._apply_result(job, 1, "编辑")
-            self.assertEqual(dlg.canvas.results, {1: "编辑"})
-            self.assertFalse(dlg.canvas.overlay_text)
-            self.assertIn("1/2", dlg.status.text())
             dlg.close()
             self.assertIsNone(dlg.canvas.original)
             self.assertIsNone(dlg.canvas.translated)
-            dlg.begin_capture(2, sample)
+            dlg.begin_capture(3, sample)
             dlg._apply_result(job, 0, "文件")
             self.assertEqual(dlg.canvas.results, {})
             self.assertEqual(dlg._finished_count, 0)
@@ -382,6 +458,215 @@ class UnifiedScreenshotLoadingDialogTests(unittest.TestCase):
         win._dismiss_window.assert_called_once_with()
         win.pet.set_state.assert_called_once_with("ocr")
         fake_preview.begin_capture.assert_called_once_with(3, sample)
+
+
+@unittest.skipUnless(os.name == "nt", "Windows desktop integration")
+class SettingsInteractionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from PySide6.QtWidgets import QApplication
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_speech_button_state_and_animation_lifetime(self):
+        from PySide6.QtCore import Qt
+        from ui.ui_main_window import SpeechButton
+        from ui.theme import theme_palette
+        button = SpeechButton()
+        self.addCleanup(button.close)
+        button.setAttribute(Qt.WA_DontShowOnScreen)
+        button.set_theme(theme_palette("apple"))
+        button.show()
+        width = button.width()
+        stop = Mock()
+        button.clicked.connect(stop)
+        for state in ("preparing", "connecting", "synthesizing", "playing"):
+            button.set_status(state)
+            self.assertTrue(button.timer.isActive())
+            self.assertEqual(button.width(), width)
+            self.assertEqual(button.accessibleName(), "停止朗读")
+            self.assertFalse(button.grab().isNull())
+        button.click()
+        stop.assert_called_once()
+        button.hide()
+        self.assertFalse(button.timer.isActive())
+        button.show()
+        self.assertTrue(button.timer.isActive())
+        button.set_status("reset")
+        button.setText("朗读选中 · extraordinary")
+        self.assertFalse(button.timer.isActive())
+        self.assertEqual(button.text(), "朗读选中")
+        self.assertIn("extraordinary", button.toolTip())
+
+    def test_dismiss_during_stream_defers_results_until_reopened(self):
+        from PySide6.QtCore import Qt
+        from PySide6.QtTest import QTest
+
+        class PreviewWindow(FloatingWindow):
+            def _init_hotkeys(self): pass
+            def _init_desktop_pet(self): self.pet = Mock(can_show_bubble=False)
+            def _init_workers(self): pass
+            def setup_tray(self): pass
+            def nuke_activate_window(self): pass
+
+        win = PreviewWindow()
+        self.addCleanup(win.deleteLater)
+        self.addCleanup(win.hide)
+        requests = []
+        win.request_translation_signal.connect(requests.append)
+        for index in range(2):
+            source = "A long selection with a delayed response. " * (100 + index)
+            win.translate_selection(source)
+            self.assertTrue(win.isVisible())
+            win._copy_timer.start(50)
+            if index:
+                QTest.keyClick(win.input_edit, Qt.Key_Escape)
+            else:
+                win.close_btn.click()
+            self.assertFalse(win._copy_timer.isActive())
+            self.assertFalse(win._activation_timer.isActive())
+            for loading in (True, False):
+                result = dict(doubao="翻译中" if loading else "完整结果" * 200,
+                              google="另一份翻译" * 100, doubao_loading=loading)
+                win._apply_worker_result(result)
+                QTest.qWait(80)
+                self.assertFalse(win.isVisible())
+                self.assertFalse(win._layout_settle_timer.isActive())
+                self.assertTrue(win._result_pending)
+            win.handle_show_window()
+            self.assertTrue(win.isVisible())
+            self.assertFalse(win._result_pending)
+            self.assertIn(result["doubao"], win.ai_result_lbl.text())
+            self.assertIn(result["google"], win.google_result_lbl.text())
+            self.assertEqual(len(requests), index + 1)
+            win.hide()
+
+    @patch("ui.settings_window.list_audio_output_devices", return_value=[])
+    def test_checkboxes_follow_preview_and_keep_native_input(self, _):
+        from PySide6.QtCore import Qt, QPoint
+        from PySide6.QtTest import QTest
+        from ui.settings_window import SettingsWindow, ThemeCheckBox
+        from ui.theme import THEME_ORDER, theme_palette
+        dialog = SettingsWindow()
+        self.addCleanup(dialog.reject)
+        dialog.setAttribute(Qt.WA_DontShowOnScreen)
+        dialog.sidebar.setCurrentRow(dialog.stacked_widget.indexOf(dialog.page_general))
+        dialog.show()
+        self.assertEqual(len(dialog.findChildren(ThemeCheckBox)), 12)
+        check = dialog.options["CHECK_UPDATES"]
+        check.setChecked(True)
+        for index, theme in enumerate(THEME_ORDER):
+            dialog.preview_theme(index)
+            self.app.processEvents()
+            image = check.grab().toImage()
+            scale = image.devicePixelRatio()
+            color = image.pixelColor(int(12 * scale), int((check.height() // 2 - 6) * scale))
+            self.assertEqual(color, QColor(theme_palette(theme)["primary"]))
+        QTest.mouseClick(check, Qt.LeftButton, pos=QPoint(12, check.height() // 2))
+        self.assertFalse(dialog.options["UPDATE_PUSH"].isEnabled())
+        QTest.keyClick(check, Qt.Key_Space)
+        self.assertTrue(dialog.options["UPDATE_PUSH"].isEnabled())
+
+    @patch("ui.settings_window.list_audio_output_devices", return_value=[])
+    @patch("ui.main_window.load_app_config", return_value={"DISPLAY_MODE": "standard"})
+    def test_minimized_settings_does_not_lock_main_or_lose_edits(self, *_):
+        from PySide6.QtCore import Qt
+        from PySide6.QtTest import QTest
+        from PySide6.QtWidgets import QSystemTrayIcon
+        from ui.tray_icon import ManboShotTrayIcon
+        from utils import windows_desktop
+        import ctypes
+
+        class PreviewWindow(FloatingWindow):
+            def _init_hotkeys(self): pass
+            def _init_desktop_pet(self): pass
+            def _init_workers(self): pass
+            def setup_tray(self): pass
+            def nuke_activate_window(self): pass
+
+        win = PreviewWindow()
+        win.show()
+        source = "Anthropic carried out a record IPO in November, but trading got off to a rocky start."
+        win.input_edit.setPlainText(source)
+        win.current_text_for_speech = win._last_translated_text = source
+        result = dict(doubao="首次公开募股后交易开局不顺。" * 5, google="上市后交易开局不利。" * 6)
+        win.update_translation(result)
+        QTest.qWait(80)
+        height = win.height()
+
+        def assert_translation_intact():
+            self.assertEqual(win.input_edit.toPlainText(), source)
+            self.assertEqual(win.current_text_for_speech, source)
+            self.assertEqual(win._last_translated_text, source)
+            self.assertTrue(win.main_scroll.isVisible())
+            self.assertIn(result["doubao"], win.ai_result_lbl.text())
+            self.assertIn(result["google"], win.google_result_lbl.text())
+            self.assertEqual(win.height(), height)
+
+        QTest.mouseClick(win.settings_btn, Qt.LeftButton)
+        dialog = win._settings_dialog
+        try:
+            assert_translation_intact()
+            dialog.ep_input.setText("unsaved-test")
+            QTest.mouseClick(dialog.minimize_button, Qt.LeftButton)
+            QTest.qWait(100)
+            self.assertTrue(dialog.isMinimized())
+            self.assertIsNone(dialog.parentWidget())
+            self.assertFalse(dialog.isModal())
+            if self.app.platformName() == "windows":
+                api = ctypes.windll.user32
+                hwnd = int(dialog.winId())
+                self.assertTrue(api.IsIconic(hwnd))
+                self.assertFalse(api.GetWindow(hwnd, 4))  # GW_OWNER
+                self.assertFalse(api.GetWindowLongW(hwnd, -20) & 0x80)  # WS_EX_TOOLWINDOW
+                self.assertTrue(api.IsWindowEnabled(int(win.winId())))
+            QTest.mouseClick(win.close_btn, Qt.LeftButton)
+            self.assertFalse(win.isVisible())
+            msg = ctypes.wintypes.MSG()
+            msg.message = windows_desktop.WM_HOTKEY
+            msg.wParam = windows_desktop.HOTKEY_ID_SHOW
+            windows_desktop.handle_event(win, b"windows_generic_MSG", ctypes.addressof(msg))
+            QTest.qWait(80)
+            assert_translation_intact()
+            QTest.mouseClick(win.settings_btn, Qt.LeftButton)
+            self.assertIs(win._settings_dialog, dialog)
+            self.assertFalse(dialog.isMinimized())
+            self.assertEqual(dialog.ep_input.text(), "unsaved-test")
+            assert_translation_intact()
+            win.hide()
+            ManboShotTrayIcon.on_tray_icon_activated(
+                SimpleNamespace(window=win), QSystemTrayIcon.ActivationReason.DoubleClick)
+            QTest.qWait(80)
+            assert_translation_intact()
+        finally:
+            dialog.reject()
+            win.hide()
+            win.deleteLater()
+        self.assertIsNone(win._settings_dialog)
+
+    @patch("ui.settings_window.list_audio_output_devices", return_value=[])
+    def test_shortcut_record_cancel_and_duplicate(self, _):
+        from PySide6.QtCore import Qt
+        from PySide6.QtTest import QTest
+        from ui.settings_window import SettingsWindow
+        dialog = SettingsWindow()
+        self.addCleanup(dialog.reject)
+        dialog._load_shortcuts(app_config.DEFAULT_CONFIG)
+        self.assertEqual(dialog.selection_mode.currentData(), "double_copy")
+        dialog.selection_mode.setCurrentIndex(dialog.selection_mode.findData("shortcut"))
+        edit = dialog.selection_edit
+        edit.click()
+        QTest.keyClick(edit, Qt.Key_T, Qt.ControlModifier | Qt.ShiftModifier)
+        self.assertEqual(edit.value, "Ctrl+Shift+T")
+        edit.click()
+        QTest.keyClick(edit, Qt.Key_C, Qt.ControlModifier)
+        self.assertTrue(edit.recording)
+        QTest.keyClick(edit, Qt.Key_Escape)
+        self.assertEqual(edit.value, "Ctrl+Shift+T")
+        edit.finish(dialog.hotkey_show_edit.value)
+        with patch("ui.settings_window.SettingsNotice.warning") as warning, patch("ui.settings_window.save_app_config") as save:
+            dialog.save_settings()
+            save.assert_not_called()
+            self.assertEqual(warning.call_args.args[1], "快捷键不可用")
 
 
 class ScreenshotBatchTranslationTests(unittest.TestCase):
@@ -464,8 +749,57 @@ class ScreenshotBatchTranslationTests(unittest.TestCase):
 
 
 class ThemeHighlightAndTtsCacheTests(unittest.TestCase):
+    def test_continuous_corner_joins_and_small_controls(self):
+        from PySide6.QtCore import QPointF, QRectF
+        from ui.corners import continuous_path
+
+        bounds = QRectF(3, 5, 100, 50)
+        path = continuous_path(bounds, 20)
+        self.assertEqual(path.boundingRect(), bounds)
+        # At the start and end of a corner the first two control points
+        # must lie on the straight edge, giving zero curvature there.
+        self.assertEqual([path.elementAt(i).y for i in (1, 2, 3)], [5] * 3)
+        self.assertEqual([path.elementAt(i).x for i in (5, 6, 7)], [103] * 3)
+        small = QRectF(0, 0, 18, 12)
+        self.assertEqual(continuous_path(small, 28).boundingRect(), small)
+        header = continuous_path(bounds, 20, top_only=True)
+        self.assertTrue(header.contains(bounds.bottomLeft() + QPointF(1, -1)))
+
     @patch("ui.settings_window.list_audio_output_devices", return_value=[])
-    @patch("ui.settings_window.QMessageBox.information")
+    def test_settings_notice_tracks_preview_and_releases_shade(self, _):
+        from PySide6.QtWidgets import QApplication, QLabel
+        from PySide6.QtCore import Qt
+        from ui.settings_window import SettingsWindow, SettingsNotice
+        from ui.theme import THEME_ORDER, theme_palette
+
+        app = QApplication.instance() or QApplication([])
+        window = SettingsWindow()
+        window.setAttribute(Qt.WA_DontShowOnScreen)
+        window.show()
+        self.addCleanup(window.close)
+        for index, name in enumerate(THEME_ORDER):
+            window.theme_group.button(index).click()
+            window.sidebar.setCurrentRow(4)
+            window.setFixedHeight(654)
+            notice = SettingsNotice(window, "设置已保存", "新的偏好设置已生效。")
+            notice.setAttribute(Qt.WA_DontShowOnScreen)
+            notice.show()
+            app.processEvents()
+            self.assertTrue(window.shade.isVisible())
+            self.assertEqual(window.shade.geometry(), window.rect())
+            window.setFixedHeight(680)
+            app.processEvents()
+            self.assertEqual(window.shade.geometry(), window.rect())
+            self.assertTrue(notice.windowFlags() & Qt.FramelessWindowHint)
+            self.assertEqual(notice.grab().toImage().pixelColor(0, 0).alpha(), 0)
+            for label in notice.findChildren(QLabel):
+                self.assertEqual(label.palette().windowText().color().name(),
+                                 theme_palette(name)["text"].lower())
+            notice.accept()
+            self.assertTrue(window.shade.isHidden())
+
+    @patch("ui.settings_window.list_audio_output_devices", return_value=[])
+    @patch("ui.settings_window.SettingsNotice.information")
     def test_theme_preview_cancel_and_save(self, *_):
         from PySide6.QtWidgets import QApplication
         from ui.settings_window import SettingsWindow

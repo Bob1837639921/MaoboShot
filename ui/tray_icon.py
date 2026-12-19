@@ -1,4 +1,5 @@
-from PySide6.QtWidgets import QSystemTrayIcon, QMenu, QStyle, QApplication, QMessageBox
+from PySide6.QtWidgets import QSystemTrayIcon, QStyle, QApplication
+from ui.corners import RoundedMenu, text_dialog
 from PySide6.QtCore import Signal, QTimer
 from PySide6.QtGui import QIcon, QAction
 from core.version import VERSION
@@ -150,19 +151,19 @@ class ManboShotTrayIcon(QSystemTrayIcon):
 
     def about(self):
         from core.updates import RELEASES
-        QMessageBox.about(None, "关于 ManboShot",
+        text_dialog(None, "关于 ManboShot",
                           f"<h2>ManboShot {VERSION}</h2><p>截图翻译 · 实时字幕 · 划词翻译</p>"
-                          f"<p><a href='{RELEASES}'>查看正式发布版本</a></p>")
+                          f"<p><a href='{RELEASES}'>查看正式发布版本</a></p>", rich=True)
 
     def setup_menu(self):
-        self.tray_menu = QMenu()
+        self.tray_menu = RoundedMenu()
         
         config = load_app_config()
         show_str = config.get("HOTKEY_SHOW", "Alt+Q")
         snip_str = config.get("HOTKEY_SNIP", "Alt+E")
         
         show_action = QAction(f"显示主界面 ({show_str})", self)
-        show_action.triggered.connect(lambda: self.window.handle_show_window(reset=True))
+        show_action.triggered.connect(lambda: self.window.handle_show_window())
         
         snip_action = QAction(f"截图翻译 ({snip_str})", self)
         snip_action.triggered.connect(lambda: self.window.start_snipping(retry=True))
@@ -205,4 +206,4 @@ class ManboShotTrayIcon(QSystemTrayIcon):
 
     def on_tray_icon_activated(self, reason):
         if reason == QSystemTrayIcon.ActivationReason.DoubleClick:
-            self.window.handle_show_window(reset=True)
+            self.window.handle_show_window()

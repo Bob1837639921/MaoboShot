@@ -60,7 +60,7 @@ else:
     def bind(window):
         unbind(window)
         config = load_app_config()
-        for key, action in (("HOTKEY_SHOW", window.handle_show_window),
+        for key, action in (("HOTKEY_SHOW", window.show_input),
                             ("HOTKEY_SNIP", window.start_snipping)):
             sequence = QKeySequence(config.get(key, ""))
             if not sequence.isEmpty():

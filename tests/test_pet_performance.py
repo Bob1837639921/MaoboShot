@@ -70,6 +70,57 @@ class PetSpritePerformanceTests(unittest.TestCase):
     def setUpClass(cls):
         cls._app = _ensure_qapp()
 
+    @patch("ui.desktop_pet.load_app_config", return_value={"PET_ENABLED": False, "PET_ID": "lihua"})
+    def test_reading_continues_through_stream_and_closes_book(self, _):
+        from ui.desktop_pet import DesktopPetWindow
+        pet = DesktopPetWindow()
+        self.addCleanup(pet.deleteLater)
+        sprite = pet.sprite
+        pet.set_state("translating")
+        size = sprite.size()
+        # Sample above the moving page and paw, on the stationary left shoulder.
+        anchor = sprite.grab().toImage().copy(44, 99, 19, 27)
+        for i in range(300):
+            pet.set_state("translating")
+            sprite._advance()
+            self.assertEqual(sprite.size(), size)
+            if i >= 20:
+                self.assertEqual(sprite.book_open, 1.)
+            if i % 5 == 0:
+                self.assertEqual(sprite.grab().toImage().copy(44, 99, 19, 27), anchor)
+        pet.set_state("success")
+        sprite._advance()
+        self.assertTrue(0 < sprite.book_open < 1)
+        for _ in range(16):
+            sprite._advance()
+        self.assertEqual(sprite.book_open, 0.)
+
+    @patch("ui.desktop_pet.load_app_config", return_value={"PET_ENABLED": False, "PET_ID": "lihua"})
+    def test_tabby_gestures_keep_the_seated_face_and_finish(self, _):
+        from ui.desktop_pet import DesktopPetWindow
+        pet = DesktopPetWindow()
+        self.addCleanup(pet.deleteLater)
+        sprite = pet.sprite
+        self.assertTrue(sprite.seated_tabby)
+        with patch.object(sprite, "_paint_frame_animation") as replace_sprite:
+            for scale in (70, 100, 140):
+                sprite.set_user_scale(scale)
+                for action in ("wave", "lick_paw"):
+                    sprite.play_action(action)
+                    for i in range(80):
+                        if i % 8 == 0:
+                            self.assertFalse(sprite.grab().isNull())
+                        sprite._advance()
+                    self.assertIsNone(sprite.current_action)
+            for state in ("ocr", "translating", "success", "partial_error", "error", "speaking"):
+                pet.set_state(state)
+                sprite._advance()
+                pet.set_state(state)
+                self.assertGreater(sprite.pose_seconds, 0)
+                self.assertIsNone(sprite.current_action)
+                sprite.grab()
+            replace_sprite.assert_not_called()
+
     def test_scale_sprite_art_downscales_layers_and_pivots(self):
         raw_art = SpriteArt(
             base=_make_pixmap(1200, 1200),

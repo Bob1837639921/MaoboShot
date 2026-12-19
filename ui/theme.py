@@ -1,7 +1,7 @@
 """Shared Qt palettes and layout metrics. Old preferences are read, never offered."""
 THEME_LABELS = {
     "fluent": "Fluent · 云雾",
-    "apple": "Apple · 极简",
+    "apple": "Apple · 纯净",
     "raycast": "Raycast · 夜幕",
     "peach": "奶杏 · 蜜桃",
 }

@@ -14,6 +14,7 @@
     "padding": 8
   },
   "rig": {
+    "pose": "seated-tabby-v2",
     "eyelid_color": "#241d19",
     "eyelid_fill": "#66563d",
     "eyes": [

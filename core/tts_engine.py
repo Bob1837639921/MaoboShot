@@ -2,18 +2,19 @@ import asyncio
 import base64
 from collections import OrderedDict
 import hashlib
+import io
+import locale
 import os
 from pathlib import Path
 import subprocess
 import tempfile
 import time
 import uuid
-import wave
 import re
 import threading
 from urllib.parse import urljoin
 import requests
-from core.config import logger, MPV_EXE, PIPER_EXE, PIPER_DIR, HYBRID_THRESHOLD, load_app_config
+from core.config import logger, PIPER_EXE, PIPER_DIR, HYBRID_THRESHOLD, load_app_config
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -127,14 +128,14 @@ def _store_cached_tts_bytes(cache_key: str, data: bytes) -> None:
             _tts_memory_cache.popitem(last=False)
 
 
-def _play_audio_bytes(audio_bytes: bytes, ext: str, prefix: str, config: dict, generation=None, extra_prefix_path: str | None = None):
+def _play_audio_bytes(audio_bytes: bytes, ext: str, prefix: str, generation=None):
     audio_path = os.path.join(tempfile.gettempdir(), f"{prefix}_{uuid.uuid4().hex}.{ext.lstrip('.')}")
     try:
         with open(audio_path, "wb") as f:
             f.write(audio_bytes)
         if generation is not None and not _is_current_playback(generation):
             return
-        _play_local_or_mpv_file(audio_path, config, generation, extra_prefix_path=extra_prefix_path)
+        _play_audio_file(audio_path, generation)
     finally:
         try:
             if os.path.exists(audio_path):
@@ -156,29 +157,8 @@ def cleanup_stale_tts_temp_files(max_age_seconds: int = 3600):
                 pass
 
 
-def _play_local_or_mpv_file(audio_path: str, config: dict, generation=None, extra_prefix_path: str | None = None):
-    player_engine = config.get("AUDIO_PLAYER", "pygame")
-    if player_engine == "mpv" and MPV_EXE.exists():
-        cmd_play = [
-            str(MPV_EXE),
-            "--no-terminal",
-            "--force-window=no",
-            "--audio-buffer=0.2",
-            "--volume=130",
-            "--af=acompressor",
-        ]
-        if extra_prefix_path and os.path.exists(extra_prefix_path):
-            cmd_play.append(extra_prefix_path)
-        cmd_play.append(audio_path)
-        p_play = subprocess.Popen(cmd_play, stderr=subprocess.PIPE, creationflags=CREATE_NO_WINDOW)
-        _add_process(p_play)
-        p_play.wait()
-        _remove_process(p_play)
-    else:
-        _play_audio_file(audio_path, generation)
-
 def stop_tts_playback():
-    """停止当前的语音合成与播放（mpv/Piper 子进程与 pygame 播放循环）"""
+    """停止当前的语音合成与播放（Piper 子进程与 pygame 播放循环）"""
     global _playback_generation
     logger.info("主动打断当前语音朗读进程")
     with _playback_lock:
@@ -205,23 +185,39 @@ def list_audio_output_devices():
         return None
 
 
+def warmup_tts():
+    def preload():
+        try:
+            import edge_tts
+            import core.edge_audio
+        except (ImportError, OSError) as error:
+            logger.warning("朗读预热失败: %s", error)
+
+    config = load_app_config()
+    if config.get("AI_TTS_PROVIDER", "edge") == "edge":
+        threading.Thread(target=preload, daemon=True).start()
+
+
+def _init_mixer(pygame, device, **options):
+    with _audio_subsystem_lock:
+        if device:
+            try:
+                pygame.mixer.init(devicename=device, **options)
+                return
+            except pygame.error:
+                logger.warning("指定的朗读输出设备不可用，改用 Windows 默认设备")
+        pygame.mixer.init(**options)
+
+
 def _play_audio_file(audio_path, generation=None):
-    """使用 pygame 播放本地音频文件，作为 mpv 不存在时的兜底方案。若 pygame 缺失则尝试用内置 winsound 播放 wav 文件。"""
+    """使用 pygame 播放本地音频文件。若 pygame 缺失则尝试用内置 winsound 播放 wav 文件。"""
     with _pygame_lock:
         if generation is not None and not _is_current_playback(generation):
             return
         try:
             import pygame
             device = load_app_config().get("AUDIO_OUTPUT_DEVICE")
-            with _audio_subsystem_lock:
-                if device:
-                    try:
-                        pygame.mixer.init(devicename=device)
-                    except pygame.error:
-                        logger.warning("指定的朗读输出设备不可用，改用 Windows 默认设备")
-                        pygame.mixer.init()
-                else:
-                    pygame.mixer.init()
+            _init_mixer(pygame, device)
             try:
                 pygame.mixer.music.load(audio_path)
                 pygame.mixer.music.play()
@@ -318,12 +314,12 @@ def _play_custom_tts(text, config, send_status, generation=None):
     if cached_bytes is not None:
         if generation is not None and not _is_current_playback(generation):
             return
-        send_status("▶️ 开始朗读...")
-        _play_audio_bytes(cached_bytes, "wav", "maoboshot_speech", config, generation)
+        send_status("playing")
+        _play_audio_bytes(cached_bytes, "wav", "maoboshot_speech", generation)
         return
 
     endpoint = urljoin(base_url.rstrip("/") + "/", route)
-    send_status("✨ 语音合成中...")
+    send_status("synthesizing")
     response = _tts_http_post(
         endpoint,
         headers=headers,
@@ -355,14 +351,163 @@ def _play_custom_tts(text, config, send_status, generation=None):
 
     if generation is not None and not _is_current_playback(generation):
         return
-    send_status("▶️ 开始朗读...")
-    _play_audio_bytes(audio_bytes, "wav", "maoboshot_speech", config, generation)
+    send_status("playing")
+    _play_audio_bytes(audio_bytes, "wav", "maoboshot_speech", generation)
+
+
+async def _stream_edge_audio(communicate, config, generation, send_status, cache_key):
+    import pygame
+
+    def active():
+        return _is_current_playback(generation)
+
+    try:
+        from core.edge_audio import EdgeAudioBuffer
+    except (ImportError, OSError):
+        logger.warning("流式解码器不可用，改用完整音频播放")
+        audio = io.BytesIO()
+        async for chunk in communicate.stream():
+            if not active():
+                return
+            if chunk["type"] == "audio":
+                audio.write(chunk["data"])
+        _store_cached_tts_bytes(cache_key, audio.getvalue())
+        audio.seek(0)
+        send_status("playing")
+        _play_audio_file(audio, generation)
+        return
+
+    buffer = EdgeAudioBuffer(active)
+    started = False
+
+    def on_start():
+        nonlocal started
+        started = True
+        send_status("playing")
+
+    def play():
+        with _pygame_lock:
+            if not active():
+                return
+            try:
+                _init_mixer(pygame, config.get("AUDIO_OUTPUT_DEVICE"),
+                            frequency=24000, channels=1, size=-16, allowedchanges=0)
+                buffer.play(on_start)
+            finally:
+                with _audio_subsystem_lock:
+                    pygame.mixer.quit()
+
+    async def receive():
+        async for chunk in communicate.stream():
+            if chunk["type"] == "audio":
+                buffer.feed(chunk["data"])
+        if active() and len(buffer.data) <= _TTS_CACHE_MAX_ITEM_BYTES:
+            _store_cached_tts_bytes(cache_key, bytes(buffer.data))
+
+    receiver = asyncio.create_task(receive())
+    player = asyncio.get_running_loop().run_in_executor(None, play)
+    try:
+        while active() and not receiver.done():
+            await asyncio.wait([receiver], timeout=0.03)
+        if not active():
+            return
+        await receiver
+    finally:
+        if not receiver.done():
+            receiver.cancel()
+        buffer.finish()
+        await asyncio.gather(receiver, return_exceptions=True)
+        error, = await asyncio.gather(player, return_exceptions=True)
+        # miniaudio holds a handle back to its source during decoding.
+        buffer.ffi_handle = None
+    if not active():
+        return
+    if error:
+        if started:
+            raise error
+        logger.warning("流式播放初始化失败，使用完整 MP3: %s", error)
+        send_status("playing")
+        _play_audio_file(io.BytesIO(buffer.data), generation)
+
+
+def _windows_voice_languages(token):
+    # SAPI 的 Language 属性可以包含多个以分号分隔的十六进制语言 ID。
+    try:
+        codes = token.GetAttribute("Language")
+    except Exception as error:
+        logger.debug("无法读取系统语音的语言属性: %s", error)
+        return
+    for code in codes.split(";"):
+        try:
+            name = locale.windows_locale.get(int(code, 16), "")
+        except ValueError:
+            continue
+        if name:
+            yield name.partition("_")[0]
+
+
+def _select_windows_voice(voice, text):
+    voices = list(voice.GetVoices())
+    if not voices:
+        raise RuntimeError("Windows 未提供可用的 SAPI 朗读语音")
+    if re.search(r"[ぁ-ヿ]", text):
+        language = "ja"
+    elif re.search(r"[가-힣]", text):
+        language = "ko"
+    elif re.search(r"[\u3400-\u9fff]", text):
+        language = "zh"
+    elif re.search(r"[A-Za-z]", text):
+        language = "en"
+    else:
+        return
+
+    default_id = voice.Voice.Id
+    # 系统默认音色优先，同语种的其他地区音色也可用。无匹配时沿用系统默认。
+    voices.sort(key=lambda token: token.Id != default_id)
+    for token in voices:
+        if language in _windows_voice_languages(token):
+            if token.Id != default_id:
+                voice.Voice = token
+            return
+
+
+def _speak_windows(voice, text, device, send_status, generation):
+    _select_windows_voice(voice, text)
+    if device:
+        for output in voice.GetAudioOutputs():
+            if output.GetDescription() == device:
+                voice.AudioOutput = output
+                break
+        else:
+            logger.warning("系统语音找不到指定的输出设备，使用默认设备")
+    if not _is_current_playback(generation):
+        return
+
+    # 异步朗读纯文本，避免把选中的网页或代码解释为 SAPI XML。
+    async_flag, purge, plain_text = 1, 2, 16
+    voice.Speak(text, async_flag | plain_text)
+    send_status("playing")
+    while not voice.WaitUntilDone(20):
+        if not _is_current_playback(generation):
+            voice.Speak("", async_flag | purge)
+            break
+
+
+def _play_windows_tts(text, config, send_status, generation):
+    import pythoncom
+    from win32com.client.dynamic import Dispatch
+
+    # 每次朗读运行在独立工作线程，COM 对象必须在该线程内创建和释放。
+    pythoncom.CoInitialize()
+    try:
+        _speak_windows(Dispatch("SAPI.SpVoice"), text, config.get("AUDIO_OUTPUT_DEVICE"),
+                       send_status, generation)
+    finally:
+        pythoncom.CoUninitialize()
+
 
 def play_voice_worker(text, status_signal=None):
-    """
-    运行在子线程中的TTS逻辑。
-    根据文本长度决定使用 Edge-TTS (云端) 还是 Piper (本地)。
-    """
+    """在工作线程中按用户选择的语音引擎朗读。"""
     if not text:
         return
 
@@ -389,16 +534,15 @@ def play_voice_worker(text, status_signal=None):
     use_local_tts = config.get("USE_LOCAL_TTS", True)
     ai_tts_provider = config.get("AI_TTS_PROVIDER", "edge")
 
-    use_cloud = len(text) > HYBRID_THRESHOLD or not use_local_tts
-    
-    if not use_cloud and not PIPER_EXE.exists():
-        logger.warning("未检测到本地 Piper.exe，已自动降级为云端语音合成")
-        use_cloud = True
-
     try:
-        send_status("⏳ 准备中...")
+        send_status("preparing")
+        if ai_tts_provider == "windows":
+            _play_windows_tts(preprocess_text_for_speech(text), config, send_status, generation)
+            return
+
+        use_cloud = len(text) > HYBRID_THRESHOLD or not use_local_tts or not PIPER_EXE.exists()
         if use_cloud:
-            send_status("☁️ 云端连接...")
+            send_status("connecting")
             if ai_tts_provider == "custom":
                 _play_custom_tts(preprocess_text_for_speech(text), config, send_status, generation)
                 return
@@ -411,14 +555,14 @@ def play_voice_worker(text, status_signal=None):
             if cached_edge is not None:
                 if not _is_current_playback(generation):
                     return
-                send_status("▶️ 开始朗读...")
-                _play_audio_bytes(cached_edge, "mp3", "maoboshot_edge", config, generation)
+                send_status("playing")
+                _play_audio_file(io.BytesIO(cached_edge), generation)
                 return
 
             async def stream_edge():
                 import edge_tts
 
-                send_status("✨ AI合成中...")
+                send_status("synthesizing")
                 communicate = edge_tts.Communicate(
                     text=safe_text_for_speech, 
                     voice=voice_name,
@@ -426,95 +570,17 @@ def play_voice_worker(text, status_signal=None):
                     volume="+50%",
                     pitch="+0Hz"
                 )
-                first_chunk = True
-
-                player_engine = config.get("AUDIO_PLAYER", "pygame")
-                if player_engine == "mpv" and MPV_EXE.exists():
-                    # 启动 mpv 接收 stdin 数据，并加上音频增强参数
-                    player_process = subprocess.Popen(
-                        [
-                            str(MPV_EXE),
-                            "--no-terminal",
-                            "--force-window=no",
-                            "--audio-buffer=0.5",     # 给云端流媒体充足的缓冲
-                            "--volume=130",           # 强行放大基础音量
-                            "--af=acompressor",       # 使用 ffmpeg 内置的音频压缩器防爆音
-                            "-"
-                        ],
-                        stdin=subprocess.PIPE,
-                        creationflags=CREATE_NO_WINDOW,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL
-                    )
-                    _add_process(player_process)
-
-                    streamed_chunks = []
-                    stream_completed = False
-                    try:
-                        async for chunk in communicate.stream():
-                            if not _is_current_playback(generation):
-                                break
-                            if chunk["type"] == "audio":
-                                if first_chunk:
-                                    send_status("▶️ 开始朗读...")
-                                    first_chunk = False
-                                streamed_chunks.append(chunk["data"])
-                                player_process.stdin.write(chunk["data"])
-                                player_process.stdin.flush()
-                        else:
-                            stream_completed = True
-                    except Exception as e:
-                        logger.error(f"Edge TTS 流式传输错误: {e}")
-                    finally:
-                        player_process.stdin.close()
-                        player_process.wait()
-                        _remove_process(player_process)
-                    if stream_completed and streamed_chunks:
-                        _store_cached_tts_bytes(edge_cache_key, b"".join(streamed_chunks))
-                else:
-                    send_status("✨ AI合成中...")
-                    cloud_audio = os.path.join(tempfile.gettempdir(), f"maoboshot_edge_{uuid.uuid4().hex}.mp3")
-                    try:
-                        await communicate.save(cloud_audio)
-                        if os.path.exists(cloud_audio):
-                            try:
-                                with open(cloud_audio, "rb") as af:
-                                    _store_cached_tts_bytes(edge_cache_key, af.read())
-                            except OSError:
-                                pass
-                        if not _is_current_playback(generation):
-                            return
-                        send_status("▶️ 开始朗读...")
-                        _play_audio_file(cloud_audio, generation)
-                    finally:
-                        try:
-                            if os.path.exists(cloud_audio):
-                                os.remove(cloud_audio)
-                        except Exception:
-                            pass
+                await _stream_edge_audio(communicate, config, generation, send_status, edge_cache_key)
 
             asyncio.run(stream_edge())
 
         else:
-            send_status("⚡ 播放中...")
+            send_status("playing")
             
             # 本地 Piper TTS
             model_cn = PIPER_DIR / "zh_CN-huayan-medium.onnx"
             model_en = PIPER_DIR / "en_US-lessac-medium.onnx"
             cache_dir = tempfile.gettempdir()
-            silence_wav = os.path.join(cache_dir, "maoboshot_silence_0.5s.wav")
-
-            # 确保存在空白音音频
-            if not os.path.exists(silence_wav):
-                try:
-                    with wave.open(silence_wav, 'wb') as f:
-                        f.setnchannels(1)
-                        f.setsampwidth(2)
-                        f.setframerate(22050)
-                        f.writeframes(b'\x00' * int(22050 * 0.5 * 2))
-                except Exception as e:
-                    logger.error(f"无法生成 silence_wav: {e}")
-
             has_chinese = bool(re.search(r'[\u4e00-\u9fff]', text))
             current_model = model_cn if has_chinese else model_en
             if not current_model.exists():
@@ -527,7 +593,7 @@ def play_voice_worker(text, status_signal=None):
             if cached_piper is not None:
                 if not _is_current_playback(generation):
                     return
-                _play_audio_bytes(cached_piper, "wav", "maoboshot_tts", config, generation, extra_prefix_path=silence_wav)
+                _play_audio_bytes(cached_piper, "wav", "maoboshot_tts", generation)
                 return
 
             temp_wav = os.path.join(cache_dir, f"maoboshot_tts_{uuid.uuid4().hex}.wav")
@@ -548,13 +614,13 @@ def play_voice_worker(text, status_signal=None):
                             _store_cached_tts_bytes(piper_cache_key, wf.read())
                     except OSError:
                         pass
-                    _play_local_or_mpv_file(temp_wav, config, generation, extra_prefix_path=silence_wav)
+                    _play_audio_file(temp_wav, generation)
             else:
                 logger.error("❌ 错误：找不到 Piper.exe")
 
     except Exception as e:
         logger.error(f"播放出错: {e}", exc_info=True)
-        send_status("❌ 出错")
+        send_status("error")
     finally:
         try:
             if "temp_wav" in locals() and os.path.exists(temp_wav):

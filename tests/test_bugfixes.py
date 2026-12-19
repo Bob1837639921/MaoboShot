@@ -1,4 +1,6 @@
+import asyncio
 import json
+import threading
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,6 +11,108 @@ import core.config as app_config
 import core.tts_engine as tts_engine
 import utils.win_api as win_api
 from core.translator import safe_google_translate
+
+
+class WindowsSpeechTests(unittest.TestCase):
+    def test_uses_installed_languages_and_prefers_system_default(self):
+        def token(name, languages):
+            return SimpleNamespace(Id=name, GetAttribute=Mock(return_value=languages))
+
+        british = token("first", "809")
+        taiwanese = token("second", "invalid;404")
+        australian = token("default", "C09")
+        voice = Mock(Voice=australian)
+        voice.GetVoices.return_value = [british, taiwanese, australian]
+        tts_engine._select_windows_voice(voice, "Hello")
+        self.assertIs(voice.Voice, australian)
+        tts_engine._select_windows_voice(voice, "中文")
+        self.assertIs(voice.Voice, taiwanese)
+        voice.GetVoices.return_value = [taiwanese]
+        tts_engine._select_windows_voice(voice, "Hello")
+        self.assertIs(voice.Voice, taiwanese)
+        voice.GetVoices.return_value = []
+        with self.assertRaises(RuntimeError):
+            tts_engine._select_windows_voice(voice, "Hello")
+
+    def test_windows_provider_takes_priority_over_hybrid_for_all_lengths(self):
+        config = {"AI_TTS_PROVIDER": "windows", "USE_LOCAL_TTS": True}
+        with patch.object(tts_engine, "load_app_config", return_value=config), \
+             patch.object(tts_engine, "_play_windows_tts") as speak:
+            for text in ("你好", "A long selection. " * 10):
+                tts_engine.play_voice_worker(text)
+                self.assertEqual(speak.call_args.args[:2], (text, config))
+            self.assertEqual(speak.call_count, 2)
+
+    def test_system_voice_uses_selected_device_and_purges_on_stop(self):
+        voice = Mock()
+        voice.GetVoices.return_value = [voice.Voice]
+        voice.Voice.GetAttribute.return_value = "404"
+        output = Mock()
+        output.GetDescription.return_value = "Headphones"
+        voice.GetAudioOutputs.return_value = [output]
+        voice.WaitUntilDone.side_effect = lambda timeout: tts_engine.stop_tts_playback()
+        generation = tts_engine._begin_playback()
+        tts_engine._speak_windows(voice, "中文", "Headphones", Mock(), generation)
+        voice.GetVoices.assert_called_once_with()
+        self.assertIs(voice.AudioOutput, output)
+        voice.Speak.assert_called_with("", 3)
+
+
+class EdgeStreamTests(unittest.TestCase):
+    # MPEG-2 Layer III, 24 kHz mono, silent frame.
+    frame = bytes.fromhex("fff364c4") + bytes(140)
+
+    def setUp(self):
+        self.generation = tts_engine._begin_playback()
+        self.addCleanup(tts_engine.clear_tts_audio_cache)
+        self.mixer = MagicMock()
+        channel = self.mixer.Channel.return_value
+        channel.get_queue.return_value = None
+        channel.get_busy.return_value = False
+        mixer_patch = patch("pygame.mixer", self.mixer)
+        mixer_patch.start()
+        self.addCleanup(mixer_patch.stop)
+
+    def test_legacy_player_preference_does_not_bypass_streaming(self):
+        config = app_config._merge_config({"AUDIO_PLAYER": "external", "USE_LOCAL_TTS": False,
+                                           "AI_TTS_PROVIDER": "edge", "AUDIO_OUTPUT_DEVICE": "Headphones"})
+        self.assertNotIn("AUDIO_PLAYER", config)
+        with patch.object(tts_engine, "load_app_config", return_value=config), \
+             patch.object(tts_engine, "_get_cached_tts_bytes", return_value=None), \
+             patch.object(tts_engine, "_stream_edge_audio") as stream, \
+             patch("edge_tts.Communicate") as communicate:
+            tts_engine.play_voice_worker("test stream")
+        stream.assert_awaited_once()
+        self.assertIs(stream.await_args.args[0], communicate.return_value)
+        self.assertEqual(stream.await_args.args[1]["AUDIO_OUTPUT_DEVICE"], "Headphones")
+
+    def test_starts_before_last_packet_and_keeps_every_frame(self):
+        playing = threading.Event()
+        audio = self.frame * 40
+
+        async def packets():
+            yield {"type": "audio", "data": audio[:3001]}
+            self.assertTrue(await asyncio.to_thread(playing.wait, 2))
+            yield {"type": "audio", "data": audio[3001:]}
+
+        asyncio.run(tts_engine._stream_edge_audio(
+            SimpleNamespace(stream=packets), {}, self.generation,
+            lambda status: playing.set(), "stream-test"))
+        pcm = b"".join(call.kwargs["buffer"] for call in self.mixer.Sound.call_args_list)
+        self.assertEqual(len(pcm), 40 * 576 * 2)
+        self.assertEqual(tts_engine._get_cached_tts_bytes("stream-test"), audio)
+        self.mixer.quit.assert_called_once()
+
+    def test_stop_cancels_waiting_stream_without_caching_partial_audio(self):
+        async def packets():
+            yield {"type": "audio", "data": self.frame}
+            tts_engine.stop_tts_playback()
+            await asyncio.sleep(5)
+
+        asyncio.run(asyncio.wait_for(tts_engine._stream_edge_audio(
+            SimpleNamespace(stream=packets), {}, self.generation, Mock(), "partial-test"), 2))
+        self.assertIsNone(tts_engine._get_cached_tts_bytes("partial-test"))
+        self.mixer.Sound.assert_not_called()
 
 
 class PygameStopPlaybackTests(unittest.TestCase):
@@ -114,7 +218,8 @@ class GoogleTranslateErrorPropagationTests(unittest.TestCase):
             RuntimeError("temporary failure"),
         ]
         source = "Hello\n已有中文段落\nWorld"
-        result = safe_google_translate(source, source="auto", target="zh-CN")
+        with patch("core.translator.load_app_config", return_value={"TRANSLATION_TARGET": "auto"}):
+            result = safe_google_translate(source, source="auto", target="zh-CN")
 
         self.assertEqual(result, "你好\n已有中文段落\nWorld")
 

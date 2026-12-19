@@ -7,10 +7,10 @@ from html import escape
 from queue import Empty, Queue
 from statistics import median
 
-from PySide6.QtCore import QEvent, QPointF, QRect, QRectF, QTimer, Qt, Signal, Slot
-from PySide6.QtGui import QImage, QPixmap, QColor, QCursor, QFont, QFontMetrics, QGuiApplication, QKeySequence, QPainter, QPen
+from PySide6.QtCore import QEvent, QPointF, QRect, QRectF, QTimer, Qt, Signal, Slot, QPropertyAnimation
+from PySide6.QtGui import QImage, QPixmap, QColor, QCursor, QFont, QFontMetrics, QGuiApplication, QKeySequence, QPainter, QPen, QRadialGradient
 from PySide6.QtWidgets import (
-    QApplication, QFileDialog, QInputDialog, QMenu, QMessageBox, QButtonGroup, QDialog, QFrame, QHBoxLayout, QSizeGrip, QSizePolicy, QLabel, QProgressBar, QPushButton, QToolTip, QVBoxLayout, QWidget,
+    QApplication, QFileDialog, QButtonGroup, QDialog, QFrame, QGraphicsOpacityEffect, QHBoxLayout, QSizeGrip, QSizePolicy, QLabel, QProgressBar, QPushButton, QToolTip, QVBoxLayout, QWidget,
 )
 
 from core.config import load_app_config, logger
@@ -19,13 +19,17 @@ from core.translator import (
     choose_translation_target, create_ai_client, friendly_ai_error,
     google_translate_text, translate_screenshot_batch,
 )
+from ui.corners import CONTROL, WINDOW, PANEL, ToolDialog, RoundedMenu, continuous_path, surface, text_dialog
+from ui.loading import draw_runner
 from ui.theme import theme_palette, effective_theme
 from ui.ui_main_window import _tool_icon
 
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
-_LETTER_RE = re.compile(r"[A-Za-z\u00C0-\u024F\u0400-\u04FF\u3040-\u30FF\uAC00-\uD7AF]")
 _BATCH_MARKER_RE = re.compile(r"\[\[\s*(\d+)\s*\]\]")
 _BATCH_MAX_CHARS = 2600
+_AI_BATCH_MAX_CHARS = 1200
+_AI_BATCH_MAX_ITEMS = 8
+_ENTRY_OVERHEAD = 10
 _ai_cache = OrderedDict()
 _ai_cache_lock = threading.Lock()
 _request_slots = threading.BoundedSemaphore(3)
@@ -43,20 +47,37 @@ def _request(cancel_event, fn, *args):
 
 
 
-def _region_needs_translation(text: str, target: str) -> bool:
+def _region_needs_translation(text: str, target: str, *, automatic=True) -> bool:
     """过滤纯数字/纯符号，或已完全处于目标语言的文本块，避免无意义的请求与像素覆盖。"""
     cleaned = (text or "").strip()
     if not cleaned:
         return False
-    has_cjk = bool(_CJK_RE.search(cleaned))
-    has_letter = bool(_LETTER_RE.search(cleaned))
-    if not has_cjk and not has_letter:
+    if not any(c.isalpha() for c in cleaned):
         return False
-    if target == "zh-CN" and has_cjk and not has_letter:
+    if not automatic:
+        return True
+    if target == "zh-CN" and all(not c.isalpha() or _CJK_RE.fullmatch(c) for c in cleaned):
         return False
-    if target == "en" and has_letter and not has_cjk:
+    if target == "en" and cleaned.isascii():
         return False
     return True
+
+
+def _untranslated_sentence(src, dst, target):
+    if target in ("zh-CN", "zh-TW") and src.strip() == dst.strip():
+        if re.search(r"[ぁ-ヿ가-힣]", src) or len(re.findall(r"[A-Za-zÀ-ɏ]+", src)) >= 2:
+            return True
+    if target != "zh-CN" or _CJK_RE.search(dst):
+        return False
+    return (len(re.findall(r"[A-Za-z]+", src)) >= 8 and not _CJK_RE.search(src))
+
+
+def _source_script(text):
+    for script, pattern in (("ja", r"[ぁ-ヿ]"), ("ko", r"[가-힣]"), ("zh", _CJK_RE),
+                            ("cyrillic", r"[Ѐ-ӿ]"), ("arabic", r"[؀-ۿ]"), ("thai", r"[ก-๛]")):
+        if re.search(pattern, text):
+            return script
+    return "other"
 
 
 def _parse_indexed_batch_translation(translated_block: str, count: int) -> dict[int, str]:
@@ -77,8 +98,23 @@ def _parse_indexed_batch_translation(translated_block: str, count: int) -> dict[
     return parsed
 
 
+def _split_ai_text(text):
+    limit = _AI_BATCH_MAX_CHARS - _ENTRY_OVERHEAD
+    while len(text) > limit:
+        window = text[:limit]
+        end = max(window.rfind(mark) for mark in ("。", "！", "？", ". ", "! ", "? ")) + 1
+        if end < limit // 2:
+            end = window.rfind(" ")
+        if end < limit // 2:
+            end = limit
+        yield text[:end].strip()
+        text = text[end:].lstrip()
+    if text:
+        yield text
+
+
 def translate_texts_batched(texts: list[str], target: str, cancel_event=None, on_result=None,
-                            *, ai_config=None, on_error=None) -> dict[str, str]:
+                            *, ai_config=None, on_error=None, refresh=False) -> dict[str, str]:
     """按编号匹配译文，每条结果就绪时通知预览，缺失项单独补译。"""
     unique_texts: list[str] = []
     seen: set[str] = set()
@@ -94,7 +130,10 @@ def translate_texts_batched(texts: list[str], target: str, cancel_event=None, on
     if cancel_event is not None and cancel_event.is_set():
         return {}
     results = {}
+    parts_by_source = {}
+    sources_by_part = {}
     if ai_config is not None:
+        from openai import APITimeoutError
         client = create_ai_client(ai_config)
         model = ai_config.get("DOUBAO_MODEL_EP", "").strip()
         if not client or not model:
@@ -110,23 +149,36 @@ def translate_texts_batched(texts: list[str], target: str, cancel_event=None, on
         with _ai_cache_lock:
             for text in unique_texts:
                 key = (scope, text)
-                if key in _ai_cache:
+                if not refresh and key in _ai_cache:
                     results[text] = _ai_cache[key]
                     _ai_cache.move_to_end(key)
         if on_result:
             for text, value in results.items():
                 on_result(text, value)
         unique_texts = [text for text in unique_texts if text not in results]
+        for src in unique_texts:
+            parts = list(_split_ai_text(src))
+            parts_by_source[src] = parts
+            for part in dict.fromkeys(parts):
+                sources_by_part.setdefault(part, []).append(src)
+        unique_texts = list(sources_by_part)
+    max_items = _AI_BATCH_MAX_ITEMS if ai_config is not None else 20
+    # Google infers one source language for the entire numbered batch.
+    previous_script = None
+    max_chars = _AI_BATCH_MAX_CHARS if ai_config is not None else _BATCH_MAX_CHARS
     batches: list[list[str]] = []
     current_batch: list[str] = []
     current_len = 0
     for item in unique_texts:
-        entry_len = len(item) + 10
-        if current_batch and (len(current_batch) >= 20 or current_len + entry_len > _BATCH_MAX_CHARS):
+        script = _source_script(item) if ai_config is None else None
+        entry_len = len(item) + _ENTRY_OVERHEAD
+        if current_batch and (script != previous_script or len(current_batch) >= max_items
+                              or current_len + entry_len > max_chars):
             batches.append(current_batch)
             current_batch = []
             current_len = 0
         current_batch.append(item)
+        previous_script = script
         current_len += entry_len
     if current_batch:
         batches.append(current_batch)
@@ -143,6 +195,8 @@ def translate_texts_batched(texts: list[str], target: str, cancel_event=None, on
     def publish(src, dst):
         if cancelled():
             return
+        if _untranslated_sentence(src, dst, target):
+            dst = ""
         if ai_config is not None and dst:
             with _ai_cache_lock:
                 _ai_cache[scope, src] = dst
@@ -153,10 +207,26 @@ def translate_texts_batched(texts: list[str], target: str, cancel_event=None, on
         if on_result is not None:
             on_result(src, dst)
 
-    def worker():
+    translated_parts = {}
+
+    def publish_part(part, value):
+        if _untranslated_sentence(part, value, target):
+            value = ""
+        ready = []
+        with lock:
+            translated_parts[part] = value
+            for src in sources_by_part[part]:
+                parts = parts_by_source[src]
+                if all(p in translated_parts for p in parts):
+                    values = [translated_parts[p] for p in parts]
+                    ready.append((src, " ".join(values) if all(values) else ""))
+        for src, dst in ready:
+            publish(src, dst)
+
+    def worker(queue, retrying):
         while not cancelled():
             try:
-                batch = pending.get_nowait()
+                batch = queue.get_nowait()
             except Empty:
                 return
             if ai_config is not None:
@@ -165,17 +235,27 @@ def translate_texts_batched(texts: list[str], target: str, cancel_event=None, on
                     if not parsed:
                         raise ValueError("No indexed translations")
                 except Exception as error:
+                    if cancelled():
+                        return
+                    if not retrying and isinstance(error, (APITimeoutError, TimeoutError)):
+                        midpoint = max(1, len(batch) // 2)
+                        retries.put(batch[:midpoint])
+                        if midpoint < len(batch):
+                            retries.put(batch[midpoint:])
+                        logger.warning("AI 截图翻译超时，重试本批 %d 条", len(batch))
+                        continue
                     logger.warning("AI 截图翻译失败: %s", type(error).__name__)
                     if on_error:
                         on_error("AI 返回格式异常" if isinstance(error, ValueError) else friendly_ai_error(error))
                     for src in batch:
-                        publish(src, "")
+                        publish_part(src, "")
                     continue
                 for i, src in enumerate(batch, 1):
-                    if i not in parsed and len(batch) > 1:
+                    needs_retry = i not in parsed or _untranslated_sentence(src, parsed[i], target)
+                    if not retrying and len(batch) > 1 and needs_retry:
                         retries.put([src])
                     else:
-                        publish(src, parsed.get(i, ""))
+                        publish_part(src, parsed.get(i, ""))
                 continue
             if len(batch) == 1:
                 src = batch[0]
@@ -198,25 +278,24 @@ def translate_texts_batched(texts: list[str], target: str, cancel_event=None, on
             for i, src in enumerate(batch, start=1):
                 if cancelled():
                     return
-                if i in parsed:
+                if i in parsed and not _untranslated_sentence(src, parsed[i], target):
                     publish(src, parsed[i])
                 else:
                     retries.put([src])
 
     # 共用最多三个请求槽位。单批正常返回时无需再创建线程。
-    def run_pending():
-        helpers = [threading.Thread(target=worker, daemon=True)
-                   for _ in range(min(2, max(0, pending.qsize() - 1)))]
+    def run_pending(queue, retrying=False):
+        helpers = [threading.Thread(target=worker, args=(queue, retrying), daemon=True)
+                   for _ in range(min(2, max(0, queue.qsize() - 1)))]
         for helper in helpers:
             helper.start()
-        worker()
+        worker(queue, retrying)
         for helper in helpers:
             helper.join()
 
-    run_pending()
+    run_pending(pending)
     if not retries.empty() and not cancelled():
-        pending = retries
-        run_pending()
+        run_pending(retries, retrying=True)
     return results
 
 
@@ -238,7 +317,122 @@ def _repair_patch(original, rect):
                   QImage.Format_BGR888).copy(rect.translated(-area.topLeft()))
 
 
-def draw_translation(image, original, bounds, text, repair=False):
+def list_font_sizes(regions):
+    """Use the median line height for runs of aligned, regularly spaced labels."""
+    groups = []
+    rows = []
+    spacing = None
+    for index, region in enumerate(regions):
+        x, y, width, height = region.bounds
+        if height <= 0 or width > 16 * height or "\n" in region.text:
+            groups.append(rows)
+            rows = []
+            spacing = None
+            continue
+        center = y + height / 2
+        if rows:
+            gap = center - rows[-1][1]
+            previous = rows[-1][2]
+            if (abs(x - rows[0][0]) > max(4, height * .4)
+                    or not 1.1 * max(height, previous) <= gap <= 3 * min(height, previous)
+                    or max(height, previous) > 1.5 * min(height, previous)
+                    or (spacing and abs(gap - spacing) > spacing * .25)):
+                groups.append(rows)
+                rows = []
+                spacing = None
+            elif spacing is None:
+                spacing = gap
+        rows.append((x, center, height, index))
+    groups.append(rows)
+    result = {}
+    for group in groups:
+        if len(group) < 3:
+            continue
+        line_height = median(row[2] for row in group)
+        row_pitch = min(b[1] - a[1] for a, b in zip(group, group[1:]))
+        # Reserve space between rows for ascenders and descenders.
+        size = max(8, min(96, round(row_pitch * .67), max(17, round(line_height * 1.05))))
+        for _, _, _, index in group:
+            result[index] = size
+    return result
+
+
+def article_layout(regions, results, original):
+    """Fit one font across aligned body text, reflowing wrapped lines as paragraphs."""
+    if original is None or len(regions) < 2:
+        return {}
+    rects = [QRect(*region.bounds) for region in regions]
+    height = median(rect.height() for rect in rects)
+    if height < 6 or sum(rect.width() > height * 16 for rect in rects) < 2:
+        return {}
+    # Group only single-column text. Avoid drawing across neighbouring controls.
+    left = min(rect.left() for rect in rects)
+    if any(rect.left() - left > height or rect.height() < height * .6 for rect in rects):
+        return {}
+    if any(a.bottom() >= b.top() for a, b in zip(rects, rects[1:])):
+        return {}
+    groups = []
+    for index, rect in enumerate(rects):
+        if index not in results:
+            continue
+        if (groups and groups[-1][-1] == index - 1
+                and rect.top() - rects[index - 1].bottom() <= height * .65):
+            groups[-1].append(index)
+        else:
+            groups.append([index])
+    if not groups:
+        return {}
+
+    blocks = []
+    for group in groups:
+        first, last = group[0], group[-1]
+        area = QRect(rects[first])
+        for index in group[1:]:
+            area = area.united(rects[index])
+        above = rects[first - 1].bottom() + 1 if first else 0
+        below = rects[last + 1].top() if last + 1 < len(rects) else original.height()
+        pad = min(round(height * .35), (area.top() - above) // 2, (below - area.bottom() - 1) // 2)
+        area.adjust(0, -pad, 0, pad)
+        text = " ".join(results[i] for i in group)
+        blocks.append((group, area, text))
+
+    font = QFont("Microsoft YaHei")
+    flags = int(Qt.AlignLeft | Qt.AlignVCenter | Qt.TextWordWrap | Qt.TextWrapAnywhere)
+    for size in range(min(96, max(17, round(height * .95))), 7, -1):
+        font.setPixelSize(size)
+        metrics = QFontMetrics(font, original)
+        if all(metrics.boundingRect(area.adjusted(1, 0, -1, 0), flags, text).height() <= area.height()
+               for _, area, text in blocks):
+            return {group[0]: (group, area, text, size) for group, area, text in blocks}
+    return {}
+
+
+def _label_rect(original, rect, metrics, text, background):
+    """Extend into blank pixels only. Leave icons, neighbouring text and dividers intact."""
+    import numpy as np
+
+    extra = max(0, metrics.height() - rect.height())
+    target = rect.adjusted(0, -extra // 2, 0, extra // 2)
+    target.setWidth(max(rect.width(), metrics.horizontalAdvance(text) + 3))
+    target = target.intersected(original.rect())
+    if target.isEmpty() or target == rect:
+        return target
+    sample_offset = target.top()
+    sample = original.copy(target).convertToFormat(QImage.Format_RGBA8888)
+    rgb = np.frombuffer(sample.constBits(), dtype=np.uint8).reshape(target.height(), target.width(), 4)[:, :, :3]
+    base = np.array(background.getRgb()[:3], dtype=np.int16)
+    occupied = (np.abs(rgb - base) > 20).any(axis=2)
+    if occupied[:rect.top() - target.top(), :rect.width()].any():
+        target.setTop(rect.top())
+    if occupied[rect.bottom() + 1 - sample_offset:, :rect.width()].any():
+        target.setBottom(rect.bottom())
+    obstacles = np.flatnonzero(occupied[:, rect.width():].any(axis=0))
+    if obstacles.size:
+        target.setWidth(rect.width() + max(0, int(obstacles[0]) - 1))
+    return target
+
+
+def draw_translation(image, original, bounds, text, repair=False, label_size=None, *, article=None):
     rect = QRect(*bounds)
     margin = max(1, rect.height() // 8)
     outside = rect.adjusted(-margin, -margin, margin, margin).intersected(original.rect())
@@ -266,18 +460,42 @@ def draw_translation(image, original, bounds, text, repair=False):
             painter.fillRect(rect, background)
         else:
             painter.drawImage(rect, patch)
-        painter.setClipRect(rect)
         painter.setPen(foreground)
         painter.setRenderHint(QPainter.TextAntialiasing)
-        text_rect = QRectF(rect.adjusted(1, 0, -1, 0))
         font = QFont("Microsoft YaHei")
+        if article is not None:
+            area, size = article
+            font.setPixelSize(size)
+            painter.setFont(font)
+            painter.setClipRect(area)
+            flags = int(Qt.AlignLeft | Qt.AlignVCenter | Qt.TextWordWrap | Qt.TextWrapAnywhere)
+            painter.drawText(area.adjusted(1, 0, -1, 0), flags, text)
+            return area
+        area = rect
+        if "\n" not in text and (label_size or rect.height() <= 26):
+            font.setPixelSize(label_size or max(17, rect.height()))
+            painter.setFont(font)
+            metrics = painter.fontMetrics()
+            area = _label_rect(original, rect, metrics, text, background)
+            if area.height() >= metrics.height() and (label_size or metrics.horizontalAdvance(text) <= area.width() - 2):
+                painter.setClipRect(area)
+                label = metrics.elidedText(text, Qt.ElideRight, max(0, area.width() - 2))
+                painter.drawText(area.adjusted(1, 0, -1, 0), int(Qt.AlignLeft | Qt.AlignVCenter), label)
+                return area
+        painter.setClipRect(area)
+        text_rect = QRectF(area.adjusted(1, 0, -1, 0))
         flags = int(Qt.AlignLeft | Qt.AlignVCenter | Qt.TextWrapAnywhere)
-        largest = max(6, min(96, round(rect.height() * 0.8)))
-        smallest = max(6, min(12, round(largest * 0.62)))
+        largest = min(label_size or 96, max(8, area.height()))
+        smallest = min(15, largest)
+        # Tight crops can have less vertical space than a normal line of text.
+        font.setPixelSize(smallest)
+        while smallest > 8 and QFontMetrics(font).height() > area.height():
+            smallest -= 1
+            font.setPixelSize(smallest)
         for size in range(largest, smallest - 1, -1):
             font.setPixelSize(size)
             painter.setFont(font)
-            if painter.boundingRect(text_rect, flags, text).height() <= rect.height():
+            if painter.boundingRect(text_rect, flags, text).height() <= area.height():
                 painter.drawText(text_rect, flags, text)
                 break
         else:
@@ -285,6 +503,7 @@ def draw_translation(image, original, bounds, text, repair=False):
             painter.drawText(text_rect, int(Qt.AlignLeft | Qt.AlignVCenter), label)
     finally:
         painter.end()
+    return area
 
 
 class ScreenshotCanvas(QWidget):
@@ -295,13 +514,41 @@ class ScreenshotCanvas(QWidget):
         self.original = None
         self.translated = None
         self.regions = ()
+        self.label_sizes = {}
+        self.drawn_rects = {}
         self.results = {}
         self.show_original = False
         self.overlay_text = ""
+        self.ai_waiting = False
         self.overlay_is_error = False
-        self.pulse_phase = 0
+        self.loading = False
+        self.started_at = 0.
+        self.progress = None
         self.setMinimumHeight(160)
         self.reset_zoom()
+
+    def region_rect(self, index):
+        return self.drawn_rects.get(index, QRect(*self.regions[index].bounds))
+
+    def reflow_article(self, repair):
+        layout = article_layout(self.regions, self.results, self.original)
+        if not layout:
+            return False
+        self.translated = self.original.copy()
+        self.drawn_rects.clear()
+        for group, area, text, size in layout.values():
+            for index in group:
+                bounds = self.regions[index].bounds
+                if index != group[0]:
+                    draw_translation(self.translated, self.original, bounds, "", repair)
+                line = QRect(*bounds)
+                line.setLeft(area.left())
+                line.setRight(area.right())
+                self.drawn_rects[index] = line
+            draw_translation(self.translated, self.original, self.regions[group[0]].bounds,
+                             text, repair, article=(area, size))
+        self.update()
+        return True
 
     def reset_zoom(self):
         self._zoom = 1.0
@@ -353,6 +600,34 @@ class ScreenshotCanvas(QWidget):
         self._offset = QPointF(max(-dx, min(dx, self._offset.x())), max(-dy, min(dy, self._offset.y())))
         return QRectF((self.width() - width) / 2, (self.height() - height) / 2, width, height).translated(self._offset)
 
+    def _wait_rect(self):
+        rect = QRectF(0, 0, min(260, self.width() - 12), 88)
+        rect.moveCenter(QRectF(self.rect()).center())
+        return rect
+
+    def _draw_wait(self, painter):
+        box = self._wait_rect()
+        painter.translate(box.topLeft())
+        w = box.width()
+        draw_runner(painter, QRectF((w - 96) / 2, 0, 96, 40), Qt.white)
+        title = "正在识别文字" if self.progress is None else ("AI 正在翻译" if self.ai_waiting else "正在翻译")
+        font = QFont("Microsoft YaHei UI")
+        font.setPixelSize(14)
+        font.setBold(True)
+        painter.setFont(font)
+        painter.setPen(Qt.white)
+        painter.drawText(QRectF(0, 42, w, 22), Qt.AlignCenter, title)
+        seconds = int(time.monotonic() - self.started_at)
+        detail = f"已用 {seconds} 秒"
+        if self.progress is not None:
+            done, total = self.progress
+            detail = f"已处理 {done}/{total} 处   ·   " + detail
+        font.setPixelSize(12)
+        font.setBold(False)
+        painter.setFont(font)
+        painter.setPen(QColor(255, 255, 255, 220))
+        painter.drawText(QRectF(0, 63, w, 22), Qt.AlignCenter, detail)
+
     def paintEvent(self, event):
         if self.original is None:
             return
@@ -363,11 +638,14 @@ class ScreenshotCanvas(QWidget):
         img_rect = self._image_rect()
         painter.drawImage(img_rect, image, QRectF(image.rect()))
 
-        if self.overlay_text:
-            if not self.overlay_is_error:
-                # 识别/翻译进行中给图片蒙一层极轻柔的呼吸暗角，凸显正在处理
-                painter.fillRect(img_rect, QColor(15, 23, 42, 42))
-
+        if self.loading and not self.show_original:
+            mask = QRadialGradient(QRectF(self.rect()).center(), 210)
+            mask.setColorAt(0, QColor(9, 14, 24, 228))
+            mask.setColorAt(.45, QColor(9, 14, 24, 212))
+            mask.setColorAt(1, QColor(9, 14, 24, 145))
+            painter.fillRect(self.rect(), mask)
+            self._draw_wait(painter)
+        elif self.overlay_is_error and self.overlay_text:
             font = QFont("Microsoft YaHei UI", 10)
             font.setBold(True)
             painter.setFont(font)
@@ -379,15 +657,13 @@ class ScreenshotCanvas(QWidget):
             pill_y = max(12.0, min(img_rect.bottom() - pill_h - 14, self.height() - pill_h - 14))
             pill_rect = QRectF(pill_x, pill_y, pill_w, pill_h)
 
-            bg_color = QColor(127, 29, 29, 224) if self.overlay_is_error else QColor(15, 23, 42, 214)
-            border_color = QColor(248, 113, 113, 180) if self.overlay_is_error else QColor(96, 165, 250, 165)
+            bg_color = QColor(127, 29, 29, 224)
+            border_color = QColor(248, 113, 113, 180)
             painter.setBrush(bg_color)
             painter.setPen(QPen(border_color, 1))
-            painter.drawRoundedRect(pill_rect, 17, 17)
+            painter.drawPath(continuous_path(pill_rect, 17))
 
-            # 左侧状态呼吸圆点
-            dot_alpha = 235 if self.overlay_is_error else (140 + (self.pulse_phase % 2) * 105)
-            dot_color = QColor(248, 113, 113, dot_alpha) if self.overlay_is_error else QColor(56, 189, 248, dot_alpha)
+            dot_color = QColor(248, 113, 113, 235)
             painter.setPen(Qt.NoPen)
             painter.setBrush(dot_color)
             painter.drawEllipse(QRectF(pill_rect.left() + 14, pill_rect.center().y() - 4, 8, 8))
@@ -406,7 +682,7 @@ class ScreenshotCanvas(QWidget):
                 x = (event.pos().x() - display.x()) * self.original.width() / display.width()
                 y = (event.pos().y() - display.y()) * self.original.height() / display.height()
                 for index, result in self.results.items():
-                    if QRectF(QRect(*self.regions[index].bounds)).contains(x, y):
+                    if QRectF(self.region_rect(index)).contains(x, y):
                         src = self.regions[index].text
                         tip_html = (
                             f"<qt><b>译文：</b>{escape(result)}<br>"
@@ -418,6 +694,58 @@ class ScreenshotCanvas(QWidget):
             event.ignore()
             return True
         return super().event(event)
+
+
+class PinnedImageWindow(ToolDialog):
+    def __init__(self, image, initial_size):
+        super().__init__(None, Qt.Window | Qt.WindowStaysOnTopHint)
+        self.setAttribute(Qt.WA_DeleteOnClose)
+        self.setWindowTitle("ManboShot · 已固定")
+        self.image = image.copy()
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 10, 16, 14)
+        self.add_header(layout, theme_palette(effective_theme(load_app_config())))
+        self.image_area = QWidget(self)
+        self.image_area.setMinimumSize(120, 48)
+        self.image_area.setAttribute(Qt.WA_TransparentForMouseEvents)
+        layout.addWidget(self.image_area, 1)
+        self.initial_size = initial_size.expandedTo(self.minimumSizeHint())
+        self.resize(self.initial_size)
+
+    def paintEvent(self, event):
+        area = self.image_area.geometry()
+        target = QRect(self.image.rect())
+        target.setSize(self.image.size().scaled(area.size(), Qt.KeepAspectRatio))
+        target.moveCenter(area.center())
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.SmoothPixmapTransform)
+        painter.drawImage(target, self.image)
+
+    def _resize_at(self, size, anchor):
+        screen = QGuiApplication.screenAt(self.mapToGlobal(anchor.toPoint())) or self.screen()
+        bounds = screen.availableGeometry()
+        size = size.boundedTo(bounds.size()).expandedTo(self.minimumSizeHint())
+        offset = QPointF(anchor.x() * (1 - size.width() / self.width()),
+                         anchor.y() * (1 - size.height() / self.height()))
+        pos = self.pos() + offset.toPoint()
+        pos.setX(max(bounds.left(), min(pos.x(), bounds.right() + 1 - size.width())))
+        pos.setY(max(bounds.top(), min(pos.y(), bounds.bottom() + 1 - size.height())))
+        self.setGeometry(QRect(pos, size))
+
+    def wheelEvent(self, event):
+        delta = event.angleDelta().y()
+        if not delta:
+            event.ignore()
+            return
+        factor = 1.2 ** (delta / 120)
+        self._resize_at(self.size() * factor, event.position())
+        event.accept()
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._resize_at(self.initial_size, event.position())
+        else:
+            super().mouseDoubleClickEvent(event)
 
 
 class ScreenshotTranslationDialog(QDialog):
@@ -442,6 +770,7 @@ class ScreenshotTranslationDialog(QDialog):
         self._use_ai = False
         self._error_message = ""
         self._completed_regions = set()
+        self._pending_regions = {}
         self._failed_regions = set()
         self._source_text = ""
         self._cancel = threading.Event()
@@ -450,7 +779,7 @@ class ScreenshotTranslationDialog(QDialog):
         self.finished.connect(self._release_capture)
 
         self._pulse_timer = QTimer(self)
-        self._pulse_timer.setInterval(420)
+        self._pulse_timer.setInterval(40)
         self._pulse_timer.timeout.connect(self._tick_pulse)
 
         self.canvas = ScreenshotCanvas(self)
@@ -483,19 +812,21 @@ class ScreenshotTranslationDialog(QDialog):
         self.min_button = QPushButton()
         self.min_button.clicked.connect(self.showMinimized)
         self._saved_results = {}
+        self._target = None
+        self._automatic = True
         self._engine = "google"
         self._pins = set()
         self._started_at = time.monotonic()
         self._repair = False
         self.engine_label = QPushButton("截图翻译")
-        self.engine_menu = QMenu(self)
+        self.engine_menu = RoundedMenu(self)
         for name, key in (("Google 翻译", "google"), ("AI 翻译", "ai"), ("仅识别文字", "ocr")):
             self.engine_menu.addAction(name, lambda checked=False, value=key: self._switch_engine(value))
         self.engine_label.setMenu(self.engine_menu)
         self.engine_label.setToolTip("切换当前截图的翻译引擎")
         self.more = QPushButton("更多")
         self.more.setObjectName("moreTools")
-        self.tools_menu = QMenu(self)
+        self.tools_menu = RoundedMenu(self)
         self.more.setMenu(self.tools_menu)
         self.copy_source = self.tools_menu.addAction("复制原文", lambda: QApplication.clipboard().setText(self._source_text))
         self.copy_target = self.tools_menu.addAction("复制译文", self._copy_translation)
@@ -571,9 +902,43 @@ class ScreenshotTranslationDialog(QDialog):
         content.addWidget(self.canvas, 1)
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
         outer.addWidget(self.shell)
+        self.minimal = False
+        self.header_opacity = QGraphicsOpacityEffect(self.header)
+        self.header_opacity.setOpacity(1)
+        self.header.setGraphicsEffect(self.header_opacity)
+        self.header_fade = QPropertyAnimation(self.header_opacity, b"opacity", self)
+        self.header_fade.setDuration(145)
+        self.header_timer = QTimer(self, singleShot=True, interval=250)
+        self.header_timer.timeout.connect(self._refresh_header)
+        for menu in (self.engine_menu, self.tools_menu):
+            menu.aboutToHide.connect(self.header_timer.start)
         self.grip = QSizeGrip(self)
         self.grip.setFixedSize(15, 15)
+        self.grip.setStyleSheet("background: transparent; image: none; border: none;")
+
+    def _refresh_header(self):
+        self.header_timer.stop()
+        visible = (not self.minimal or self.underMouse() or self.engine_menu.isVisible()
+                   or self.tools_menu.isVisible() or not self.retry_button.isHidden()
+                   or self._failed_count or not self.loading_bar.isHidden()
+                   or self.canvas.show_original or self.isMaximized())
+        self.header_fade.stop()
+        self.header_fade.setStartValue(self.header_opacity.opacity())
+        self.header_fade.setEndValue(1. if visible else 0.)
+        self.header_fade.start()
+
+    def enterEvent(self, event):
+        super().enterEvent(event)
+        if self.minimal:
+            self.header_timer.stop()
+            self._refresh_header()
+
+    def leaveEvent(self, event):
+        super().leaveEvent(event)
+        if self.minimal:
+            self.header_timer.start()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -613,10 +978,14 @@ class ScreenshotTranslationDialog(QDialog):
         return super().eventFilter(obj, event)
 
     def _tick_pulse(self):
-        self.canvas.pulse_phase += 1
-        self.canvas.update()
+        if not self.canvas.show_original and self.canvas.isVisible():
+            self.canvas.update(self.canvas._wait_rect().toAlignedRect())
 
-    def _set_loading_visual(self, active: bool, overlay_text: str = "", is_error: bool = False):
+    def _set_loading_visual(self, active: bool, overlay_text: str = "", is_error: bool = False, *, ai=False):
+        self.canvas.ai_waiting = active and ai
+        self.canvas.loading = active
+        self.canvas.started_at = self._started_at
+        self.canvas.progress = None
         self.canvas.overlay_text = overlay_text
         self.canvas.overlay_is_error = is_error
         if active:
@@ -631,6 +1000,8 @@ class ScreenshotTranslationDialog(QDialog):
 
     def _set_status_text(self, text: str):
         self._base_status_text = text
+        if self.minimal:
+            self.header_timer.start()
         if text == "翻译完成":
             self.status.setToolTip(f"翻译耗时 {time.monotonic()-self._started_at:.2f} 秒")
         else:
@@ -648,37 +1019,47 @@ class ScreenshotTranslationDialog(QDialog):
 
 
     def _apply_dialog_theme_and_geometry(self, image):
-        palette = theme_palette(effective_theme(load_app_config()))
+        config = load_app_config()
+        palette = theme_palette(effective_theme(config))
+        minimal = config.get("DISPLAY_MODE") == "minimal" and config.get("MINIMAL_HOVER", True)
+        if self.minimal != minimal:
+            self.minimal = minimal
+            # Reserve a transparent band so showing tools never shifts the image.
+            layout = self.layout() if minimal else self.shell.layout()
+            layout.insertWidget(0, self.header)
+            self.header.show()
+        self.header_fade.stop()
+        self.header_opacity.setOpacity(1)
         self._icon_color = palette["muted"]
         _tool_icon(self.close_button, "\ue8bb", "关闭", self._icon_color)
         _tool_icon(self.min_button, "\ue921", "最小化", self._icon_color)
         self._refresh_size_icon()
-        r = min(palette["control"], 14)
-        corner = min(palette["radius"], 20)
+        surface(self.shell, palette["window_bg"], WINDOW, palette["border"])
+        surface(self.header, palette["surface"], WINDOW - 1, top_only=not self.minimal)
+        surface(self.switch, palette["active"], CONTROL)
+        for button in self.header.findChildren(QPushButton):
+            if button in (self.translated_button, self.original_button):
+                surface(button, None, CONTROL - 3, checked=palette["surface"])
+            elif button is self.full_button:
+                surface(button, palette["primary"], hover=palette["primary_hover"],
+                        pressed=palette["primary_pressed"], disabled=palette["active"])
+            else:
+                surface(button, None, hover=palette["active"])
         self.setStyleSheet(f"""
-            QFrame#previewShell {{ background: {palette['window_bg']}; border: 1px solid {palette['border']};
-                border-radius: {corner}px; }}
-            QFrame#captureHeader {{ background: {palette['surface']}; border: none;
-                border-top-left-radius: {corner}px; border-top-right-radius: {corner}px;
-                border-bottom: 1px solid {palette['border']}; }}
+            QFrame#previewShell, QFrame#captureHeader, QFrame#viewSwitch {{
+                background: transparent; border: none; }}
+            QFrame#captureHeader {{ border-bottom: 1px solid {palette['border']}; }}
             QFrame#windowDivider {{ background: {palette['border']}; border: none; }}
-            QMenu {{ background: {palette['surface']}; color: {palette['text']}; border: 1px solid {palette['border']}; padding: 5px; }}
-            QMenu::item {{ padding: 6px 16px; }}
-            QMenu::item:selected {{ background: {palette['active']}; }}
             QPushButton#engine {{ padding: 0 15px 0 0; color: {palette['text']}; font-size: 14px; font-weight: 700; }}
             QPushButton#moreTools {{ padding-right: 18px; }}
             QPushButton::menu-indicator {{ subcontrol-position: right center; }}
             QLabel#captureStatus {{ color: {palette['muted']}; font-size: 12px; }}
-            QFrame#viewSwitch {{ background: {palette['active']}; border: none; border-radius: {r}px; }}
             QPushButton {{ background: transparent; color: {palette['text']}; border: none;
-                border-radius: {r}px; padding: 8px 10px; font-size: 13px; }}
-            QPushButton:hover {{ background: {palette['active']}; }}
-            QFrame#viewSwitch QPushButton {{ color: {palette['muted']}; padding: 0; border-radius: {r-2}px; }}
-            QFrame#viewSwitch QPushButton:checked {{ background: {palette['surface']};
+                padding: 8px 10px; font-size: 13px; }}
+            QFrame#viewSwitch QPushButton {{ color: {palette['muted']}; padding: 0; }}
+            QFrame#viewSwitch QPushButton:checked {{
                 color: {palette['ai_accent']}; font-weight: 600; }}
-            QPushButton#fullTranslation:enabled {{ background: {palette['primary']}; color: white; font-weight: 600; }}
-            QPushButton#fullTranslation:enabled:hover {{ background: {palette['primary_hover']}; }}
-            QPushButton#closePreview:hover {{ background: {palette['active']}; }}
+            QPushButton#fullTranslation:enabled {{ color: white; font-weight: 600; }}
             QPushButton:disabled {{ color: {palette['muted']}; }}
             QProgressBar {{ background: {palette['border']}; border: none; }}
             QProgressBar::chunk {{ background: {palette['primary']}; }}
@@ -688,8 +1069,8 @@ class ScreenshotTranslationDialog(QDialog):
         screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
         if screen:
             available = screen.availableGeometry()
-            width = min(max(650, image.width() + 24), round(available.width() * 0.9))
-            height = min(max(270, image.height() + 88), round(available.height() * 0.85))
+            width = min(max(650, round(image.width() * 1.25) + 24), round(available.width() * 0.9))
+            height = min(max(270, round(image.height() * 1.25) + 88), round(available.height() * 0.85))
             self.resize(width, height)
             self.move(available.center() - self.rect().center())
 
@@ -698,6 +1079,7 @@ class ScreenshotTranslationDialog(QDialog):
         self._cancel_job()
         self._cancel = threading.Event()
         self._saved_results.clear()
+        self._target = None
         self._started_at = time.monotonic()
         self.engine_label.setEnabled(False)
         self._capture_id = capture_id
@@ -751,6 +1133,9 @@ class ScreenshotTranslationDialog(QDialog):
         self._source_text = source_text
         self._started_at = time.monotonic()
         config = load_app_config()
+        if self._target is None or engine is None:
+            self._target = choose_translation_target(source_text, config)
+            self._automatic = config.get("TRANSLATION_TARGET", "auto") == "auto"
         if engine is None:
             self._saved_results.clear()
             if config.get("MERGE_PARAGRAPHS"):
@@ -769,6 +1154,8 @@ class ScreenshotTranslationDialog(QDialog):
         self._completed_regions.clear()
         self._failed_regions.clear()
         self.canvas.regions = regions
+        self.canvas.label_sizes = list_font_sizes(regions)
+        self.canvas.drawn_rects.clear()
         self.canvas.results = {}
         self._finished_count = 0
         self._failed_count = 0
@@ -778,7 +1165,8 @@ class ScreenshotTranslationDialog(QDialog):
         self.full_button.setEnabled(bool(source_text and source_text.strip()))
         self.copy_button.setEnabled(True)
         self._set_status_text(f"翻译中 0/{len(regions)}")
-        self._set_loading_visual(True, f"正在翻译图中文字 (0/{len(regions)})…")
+        self._set_loading_visual(True, ai=self._use_ai)
+        self.canvas.progress = (0, len(regions))
         self.loading_bar.setRange(0, len(regions))
         self.loading_bar.setValue(0)
 
@@ -797,10 +1185,9 @@ class ScreenshotTranslationDialog(QDialog):
             for index, value in enumerate(self._saved_results[self._engine]):
                 self._apply_result(self._job, index, value)
             return
-        target = choose_translation_target(source_text)
         threading.Thread(
             target=self._translate_regions_worker,
-            args=(regions, target, self._job, self._cancel, config if self._use_ai else None),
+            args=(regions, self._target, self._job, self._cancel, config if self._use_ai else None),
             daemon=True,
         ).start()
 
@@ -813,6 +1200,7 @@ class ScreenshotTranslationDialog(QDialog):
     def open_text_only(self, text, engine=None):
         """无可用 OCR 坐标或从主窗重试时，按原文行序复用同一截图引擎。"""
         self._saved_results.clear()
+        self._target = None
         self._in_full_view = False
         self._capture_id = -self._job - 1
         lines = tuple(OcrRegion(line, (0, i * 2, 1, 1))
@@ -820,7 +1208,7 @@ class ScreenshotTranslationDialog(QDialog):
         self.start_region_translation(self._capture_id, lines, text, engine)
         if self._engine == "ocr":
             self._release_capture()
-            QMessageBox.information(self, "识别文字", text)
+            text_dialog(self, "识别文字", text)
             return
         self._open_full()
 
@@ -831,7 +1219,7 @@ class ScreenshotTranslationDialog(QDialog):
                 continue
             if cancel.is_set():
                 return
-            if not _region_needs_translation(region.text, target):
+            if not _region_needs_translation(region.text, target, automatic=self._automatic):
                 self._region_ready.emit(job, index, region.text)
             else:
                 key = " ".join(region.text.splitlines()).strip()
@@ -863,40 +1251,45 @@ class ScreenshotTranslationDialog(QDialog):
             self._failed_regions.add(index)
             self._failed_count += 1
         elif text != region.text:
-            if not self._in_full_view:
-                draw_translation(self.canvas.translated, self.canvas.original, region.bounds, text, self._repair)
-            self.canvas.results[index] = text
-            self.canvas.update()
+            self._pending_regions[index] = text
+
         total = len(self.canvas.regions)
-        if self._in_full_view:
-            if self._finished_count == total:
-                self.full_translation_finished.emit(self._full_result())
-                self._release_capture()
-            return
         if self._finished_count < total:
-            self.loading_bar.setValue(self._finished_count)
-            if self.canvas.results and self.canvas.overlay_text:
-                self.canvas.overlay_text = ""
-                self._pulse_timer.stop()
-                self.canvas.update()
-            elif not self.canvas.results:
-                self.canvas.overlay_text = f"正在翻译图中文字 ({self._finished_count}/{total})…"
-            self._set_status_text(f"翻译中 {self._finished_count}/{total}")
+            if not self._in_full_view:
+                self.canvas.progress = (self._finished_count, total)
+                self.loading_bar.setValue(self._finished_count)
+                self._set_status_text(f"翻译中 {self._finished_count}/{total}")
+            return
+
+        # Publish one complete image after layout, regardless of engine or arrival order.
+        self.canvas.results.update(self._pending_regions)
+        if self._in_full_view:
+            self.full_translation_finished.emit(self._full_result())
+            self._release_capture()
+            return
+        if not self.canvas.reflow_article(self._repair):
+            for i in sorted(self._pending_regions):
+                self.canvas.drawn_rects[i] = draw_translation(
+                    self.canvas.translated, self.canvas.original, self.canvas.regions[i].bounds,
+                    self._pending_regions[i], self._repair, self.canvas.label_sizes.get(i),
+                )
+        self._pending_regions.clear()
+        self._set_loading_visual(False)
+        if self._failed_count == total:
+            self.retry_button.setText("重试")
+            self.switch.hide()
+            self._set_status_text(self._error_message or "原位翻译失败")
+            self.retry_button.show()
+        elif self._failed_count:
+            self._set_status_text(self._error_message or f"{self._failed_count} 处未译")
         else:
-            self._set_loading_visual(False)
-            if self._failed_count == total:
-                self.retry_button.setText("重试")
-                self.switch.hide()
-                self._set_status_text(self._error_message or "原位翻译失败")
-                self.retry_button.show()
-            elif self._failed_count:
-                self._set_status_text(self._error_message or f"{self._failed_count} 处未译")
-            else:
-                self._set_status_text("翻译完成")
+            self._set_status_text("翻译完成" if self.canvas.results else "译文与原文相同")
         self.copy_button.setEnabled(True)
 
     def _toggle_original(self, original):
         self.canvas.show_original = original
+        if self.minimal:
+            self._refresh_header()
         if self._base_status_text:
             self._set_status_text(self._base_status_text)
         self.copy_button.setEnabled(original or bool(self.canvas.results) or self.canvas.original is not None)
@@ -908,7 +1301,7 @@ class ScreenshotTranslationDialog(QDialog):
         if engine == "ai":
             config = load_app_config()
             if not config.get("DOUBAO_API_KEY") or not config.get("DOUBAO_MODEL_EP"):
-                QMessageBox.information(self, "AI 翻译", "请先在设置中填写 API Key 和模型名称。")
+                text_dialog(self, "AI 翻译", "请先在设置中填写 API Key 和模型名称。")
                 return
         if self._finished_count == len(self.canvas.regions) and not self._failed_count:
             self._saved_results[self._engine] = [
@@ -929,7 +1322,7 @@ class ScreenshotTranslationDialog(QDialog):
 
     def _compare(self):
         from PySide6.QtWidgets import QPlainTextEdit
-        dialog = QDialog(self)
+        dialog = ToolDialog(self)
         dialog.setWindowTitle("双语对照")
         dialog.resize(560, 440)
         view = QPlainTextEdit()
@@ -937,7 +1330,13 @@ class ScreenshotTranslationDialog(QDialog):
         view.setPlainText("\n\n".join(
             region.text + "\n" + self.canvas.results[i] if i in self.canvas.results else region.text
             for i, region in enumerate(self.canvas.regions)))
-        QVBoxLayout(dialog).addWidget(view)
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(18, 12, 18, 18)
+        palette = theme_palette(effective_theme(load_app_config()))
+        dialog.add_header(layout, palette)
+        surface(view, palette["surface"], PANEL, palette["border"])
+        view.setStyleSheet(f"background: transparent; color: {palette['text']}; border: none; padding: 10px; font-size: 18px;")
+        layout.addWidget(view)
         dialog.exec()
         dialog.deleteLater()
 
@@ -950,20 +1349,14 @@ class ScreenshotTranslationDialog(QDialog):
             return
         path, _ = QFileDialog.getSaveFileName(self, "保存图片", "ManboShot.png", "PNG 图片 (*.png)")
         if path and not image.save(path, "PNG"):
-            QMessageBox.warning(self, "保存失败", "请检查文件路径或写入权限。")
+            text_dialog(self, "保存失败", "请检查文件路径或写入权限。")
 
     def _pin(self):
         image = self._current_image()
         if image is None:
             return
-        pin = QDialog(None, Qt.Window | Qt.WindowStaysOnTopHint)
-        pin.setAttribute(Qt.WA_DeleteOnClose)
+        pin = PinnedImageWindow(image, self.canvas.size())
         pin.setWindowIcon(self.windowIcon())
-        pin.setWindowTitle("ManboShot · 已固定")
-        pin.resize(self.canvas.size())
-        canvas = ScreenshotCanvas(pin)
-        canvas.original = canvas.translated = image.copy()
-        QVBoxLayout(pin).addWidget(canvas)
         self._pins.add(pin)
         pin.finished.connect(lambda _: self._pins.discard(pin))
         pin.show()
@@ -975,11 +1368,11 @@ class ScreenshotTranslationDialog(QDialog):
         point = QPointF((pos.x()-display.x()) * self.canvas.original.width()/display.width(),
                         (pos.y()-display.y()) * self.canvas.original.height()/display.height())
         for index, region in enumerate(self.canvas.regions):
-            if QRectF(*region.bounds).contains(point):
+            if QRectF(self.canvas.region_rect(index)).contains(point):
                 break
         else:
             return
-        menu = QMenu(self)
+        menu = RoundedMenu(self)
         source = menu.addAction("复制此处原文")
         edit = menu.addAction("编辑译文")
         retry = menu.addAction("重新翻译此处")
@@ -994,8 +1387,8 @@ class ScreenshotTranslationDialog(QDialog):
         if action == source:
             QApplication.clipboard().setText(region.text)
         elif action == edit:
-            value, ok = QInputDialog.getMultiLineText(self, "编辑译文", region.text,
-                                                     self.canvas.results.get(index, region.text))
+            value, ok = text_dialog(self, "编辑译文", region.text,
+                                    edit=self.canvas.results.get(index, region.text))
             if ok and value.strip() and job == self._job:
                 self._replace_region(index, value.strip())
         elif action == retry:
@@ -1011,9 +1404,10 @@ class ScreenshotTranslationDialog(QDialog):
             self._failed_count -= 1
         self.canvas.results.pop(index, None)
         painter = QPainter(self.canvas.translated)
-        rect = QRect(*region.bounds)
+        rect = self.canvas.drawn_rects.pop(index, QRect(*region.bounds))
         painter.drawImage(rect, self.canvas.original, rect)
         painter.end()
+        self.canvas.reflow_article(self._repair)
         self.translated_button.setChecked(True)
         self.switch.show()
         self.retry_button.hide()
@@ -1024,21 +1418,25 @@ class ScreenshotTranslationDialog(QDialog):
         self.canvas.update()
         self._set_status_text("正在重译…")
         job, cancel, config = self._job, self._cancel, load_app_config()
-        target = choose_translation_target(self._source_text)
+        target = self._target
         use_ai = self._use_ai
 
         def retry():
             try:
                 if use_ai:
-                    client = create_ai_client(config)
-                    result = _request(cancel, translate_screenshot_batch, client,
-                                      config["DOUBAO_MODEL_EP"], [region.text], target).get(1, "")
+                    source = " ".join(region.text.splitlines()).strip()
+                    result = translate_texts_batched(
+                        [source], target, cancel_event=cancel, ai_config=config, refresh=True,
+                        on_error=lambda message: self._engine_error.emit(job, message),
+                    ).get(source, "")
                 else:
                     result = _request(cancel, google_translate_text.__wrapped__, region.text, target)
             except Exception as error:
                 logger.warning("单区重译失败: %s", type(error).__name__)
                 result = ""
             if not cancel.is_set():
+                if _untranslated_sentence(region.text, result, target):
+                    result = ""
                 self._region_ready.emit(job, index, result)
         threading.Thread(target=retry, daemon=True).start()
 
@@ -1051,6 +1449,11 @@ class ScreenshotTranslationDialog(QDialog):
         QTimer.singleShot(1200, lambda: self.copy_button.setText("复制" if self.width() < 570 else "复制图片"))
 
     def keyPressEvent(self, event):
+        if self.minimal and event.key() == Qt.Key_Tab:
+            self.header_fade.stop()
+            self.header_opacity.setOpacity(1)
+            event.accept()
+            return
         if event.key() == Qt.Key.Key_Space and self._engine != "ocr" and self.original_button.isEnabled():
             if not event.isAutoRepeat():
                 (self.translated_button if self.canvas.show_original else self.original_button).click()
@@ -1067,17 +1470,23 @@ class ScreenshotTranslationDialog(QDialog):
         rows = []
         for index, region in enumerate(self.canvas.regions):
             x, y, w, h = region.bounds
-            value = self.canvas.results.get(index, region.text) if index in self._completed_regions else "…"
+            # Google full-text view can show completed lines without painting the preview.
+            value = self._pending_regions.get(index, self.canvas.results.get(index, region.text))
+            if index not in self._completed_regions:
+                value = "…"
             rows.append(([(x, y), (x + w, y + h)], value))
         failed = self._failed_count == len(rows)
         result = {
             "preview_id": self._capture_id,
+            "target": self._target,
             "untranslated": 0 if failed else self._failed_count,
             "ai_enabled": self._use_ai,
             "google_enabled": not self._use_ai,
         }
         key = "doubao" if self._use_ai else "google"
         result[key + "_loading"] = self._finished_count < len(rows)
+        if self._use_ai and result["doubao_loading"]:
+            return result
         if failed and self._use_ai:
             result["doubao_error"] = self._error_message or "AI 截图翻译失败"
         else:
@@ -1118,12 +1527,14 @@ class ScreenshotTranslationDialog(QDialog):
         self.switch.show()
         self.translated_button.setChecked(True)
         self._set_status_text(f"重试 {len(subset)} 处…")
+        self._set_loading_visual(True, ai=self._use_ai)
+        self.canvas.progress = (self._finished_count, len(self.canvas.regions))
         self.loading_bar.setRange(0, len(self.canvas.regions))
         self.loading_bar.setValue(self._finished_count)
         self.loading_bar.show()
         threading.Thread(
             target=self._translate_regions_worker,
-            args=(self.canvas.regions, choose_translation_target(self._source_text), self._job,
+            args=(self.canvas.regions, self._target, self._job,
                   self._cancel, load_app_config() if self._use_ai else None, subset),
             daemon=True,
         ).start()
@@ -1143,5 +1554,8 @@ class ScreenshotTranslationDialog(QDialog):
 
     def _cancel_job(self):
         self._cancel.set()
+        self._pending_regions.clear()
+        self.canvas.loading = False
+        self.canvas.ai_waiting = False
         self._job += 1
         self._pulse_timer.stop()

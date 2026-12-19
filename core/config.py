@@ -43,22 +43,30 @@ def _user_data_dir():
 # --- 工具路径 ---
 _tool_dir_override = os.getenv("MAOBOSHOT_TOOL_DIR")
 if _tool_dir_override:
-    TOOL_DIR = Path(_tool_dir_override)
-elif (APP_DIR / "mpv").exists():
-    TOOL_DIR = APP_DIR / "mpv"
+    PIPER_DIR = Path(_tool_dir_override)
+elif (APP_DIR / "piper").exists():
+    PIPER_DIR = APP_DIR / "piper"
 else:
-    TOOL_DIR = RESOURCE_DIR / "mpv"
+    PIPER_DIR = RESOURCE_DIR / "piper"
 
-MPV_EXE = TOOL_DIR / ("mpv.exe" if os.name == "nt" else "mpv")
-PIPER_DIR = TOOL_DIR  # 假设 piper 在同一个外部工具目录
 PIPER_EXE = PIPER_DIR / ("piper.exe" if os.name == "nt" else "piper")
 PIPER_MODEL = PIPER_DIR / "zh_CN-huayan-medium.onnx"
 
 # --- 配置管理 (支持动态设置) ---
 USER_DATA_DIR = _user_data_dir()
 CONFIG_FILE = USER_DATA_DIR / "config.json"
+TRANSLATION_LANGUAGES = {
+    "auto": "自动（中英互译）",
+    "zh-CN": "简体中文", "zh-TW": "繁体中文", "en": "英语",
+    "ja": "日语", "ko": "韩语", "fr": "法语", "de": "德语",
+    "es": "西班牙语", "pt": "葡萄牙语", "it": "意大利语",
+    "ru": "俄语", "vi": "越南语", "th": "泰语", "id": "印度尼西亚语",
+    "ms": "马来语", "ar": "阿拉伯语", "hi": "印地语", "tr": "土耳其语",
+    "nl": "荷兰语", "pl": "波兰语",
+}
 DEFAULT_CONFIG = {
     "SCREENSHOT_TRANSLATOR": "google",
+    "TRANSLATION_TARGET": "auto",
     "MERGE_PARAGRAPHS": False,
     "REPAIR_BACKGROUND": False,
     "LIVE_INTERVAL": 1500,
@@ -72,6 +80,13 @@ DEFAULT_CONFIG = {
     "DOUBAO_MODEL_EP": os.getenv("DOUBAO_MODEL_EP", ""),
     "AI_BASE_URL": os.getenv("AI_BASE_URL", "https://ark.cn-beijing.volces.com/api/v3"),
     "THEME": "fluent",
+    "DISPLAY_MODE": "standard",
+    "MINIMAL_ENGINE": "doubao",
+    "MINIMAL_SOURCE": False,
+    "MINIMAL_HOVER": True,
+    "MINIMAL_DISMISS": True,
+    "MINIMAL_COPY": True,
+    "MINIMAL_TIMEOUT": 0,
     "USE_LOCAL_TTS": True,
     "AI_TTS_PROVIDER": "edge",
     "TTS_API_FORMAT": "speech",
@@ -80,10 +95,11 @@ DEFAULT_CONFIG = {
     "TTS_MODEL": os.getenv("TTS_MODEL", ""),
     "TTS_VOICE": os.getenv("TTS_VOICE", ""),
     "TTS_STYLE": os.getenv("TTS_STYLE", ""),
-    "AUDIO_PLAYER": "pygame",
     "AUDIO_OUTPUT_DEVICE": "",
     "HOTKEY_SHOW": "Alt+Q",
     "HOTKEY_SNIP": "Alt+E",
+    "SELECTION_MODE": "double_copy",
+    "HOTKEY_SELECTION": "Ctrl+Shift+Q",
     "PET_ENABLED": True,
     "PET_ID": "lihua",
     "PET_BUBBLE_ENABLED": True,
@@ -98,6 +114,17 @@ _config_cache_key = None
 
 def _merge_config(data):
     merged = {**DEFAULT_CONFIG, **data}
+    for key, choices in (("DISPLAY_MODE", ("standard", "minimal")),
+                         ("MINIMAL_ENGINE", ("doubao", "google")),
+                         ("MINIMAL_TIMEOUT", (0, 5, 10, 20, 30, 60))):
+        if merged[key] not in choices:
+            merged[key] = DEFAULT_CONFIG[key]
+    merged.pop("AUDIO_PLAYER", None)  # 旧配置中的播放器选项已移除
+    target = merged["TRANSLATION_TARGET"]
+    if not isinstance(target, str) or target not in TRANSLATION_LANGUAGES:
+        merged["TRANSLATION_TARGET"] = "auto"
+    if merged["SELECTION_MODE"] not in ("double_copy", "shortcut", "off"):
+        merged["SELECTION_MODE"] = "double_copy"
     if merged["SCREENSHOT_TRANSLATOR"] not in ("google", "ai", "ocr"):
         merged["SCREENSHOT_TRANSLATOR"] = "google"
     for key, low, high in (("LIVE_INTERVAL", 600, 10000), ("WINDOW_WIDTH", 440, 960),

@@ -31,8 +31,9 @@ class NormalizeGoogleSourceTextTests(unittest.TestCase):
         self.assertEqual(normalize_google_source_text(zh_text), zh_text)
 
     def test_choose_google_translation_args_detects_dominant_language(self):
-        self.assertEqual(choose_google_translation_args("你好世界 hello"), ("auto", "en"))
-        self.assertEqual(choose_google_translation_args("Hello world 你好"), ("auto", "zh-CN"))
+        config = {"TRANSLATION_TARGET": "auto"}
+        self.assertEqual(choose_google_translation_args("你好世界 hello", config), ("auto", "en"))
+        self.assertEqual(choose_google_translation_args("Hello world 你好", config), ("auto", "zh-CN"))
 
 
 class OcrRestoreLayoutTests(unittest.TestCase):

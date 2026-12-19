@@ -20,7 +20,7 @@ tmp/
 .vscode/
 
 # 项目的大文件依赖 (让用户自己下载)
-mpv/
+piper/
 *.exe
 *.log
 

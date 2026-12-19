@@ -23,7 +23,6 @@ EXCLUDED_MODULES = (
     "pythonwin",
     "win32ui",
     "win32uiole",
-    "win32com",
     # 未使用的 PySide6 模块（仅使用 QtCore / QtGui / QtWidgets / QtNetwork）
     "PySide6.QtQml",
     "PySide6.QtQmlMeta",
@@ -85,7 +84,6 @@ PRUNABLE_INTERNAL_PATHS = (
     "pygame/libwebp-7.dll",
     "pygame/libtiff-5.dll",
     "Pythonwin",
-    "win32com",
 )
 
 PRUNABLE_INTERNAL_GLOBS = (
@@ -110,7 +108,7 @@ PRUNABLE_INTERNAL_GLOBS = (
 def build_pyinstaller_args(project_root: Path, dist_dir: Path, build_dir: Path, spec_dir: Path) -> list[str]:
     icon_path = project_root / "icon.ico"
     assets_path = project_root / "assets"
-    mpv_path = project_root / "mpv"
+    piper_path = project_root / "piper"
 
     args = [
         str(project_root / 'main.py'),
@@ -128,15 +126,11 @@ def build_pyinstaller_args(project_root: Path, dist_dir: Path, build_dir: Path, 
         f'--add-data={icon_path};.',
     ]
 
+    if (piper_path / "piper.exe").is_file():
+        args.append(f"--add-data={piper_path};piper")
+
     if assets_path.exists():
         args.append(f'--add-data={assets_path};assets')
-
-    # 可选：如果项目里存在 mpv 文件夹，才进行打包
-    if mpv_path.exists():
-        args.append(f'--add-data={mpv_path};mpv')
-    else:
-        print(f"Warning: mpv folder not found at {mpv_path}! Skipping its package.")
-        print("Tip: Default Edge TTS + pygame still works without mpv.")
 
     # --- 🩹 补全动态加载依赖 ---
     args.extend([

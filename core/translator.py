@@ -8,7 +8,7 @@ from functools import lru_cache
 from PySide6.QtCore import QObject, Signal, Slot
 import requests
 from requests.adapters import HTTPAdapter
-from core.config import logger, load_app_config
+from core.config import TRANSLATION_LANGUAGES, logger, load_app_config
 
 HAS_IPA = importlib.util.find_spec("eng_to_ipa") is not None
 _ipa_module = None
@@ -119,6 +119,7 @@ GOOGLE_TRANSLATE_HEADERS = {
 
 AI_STREAM_TIMEOUT = 20
 AI_FALLBACK_TIMEOUT = 30
+AI_SCREENSHOT_TIMEOUT = 120
 
 
 class EmptyAIResponseError(RuntimeError):
@@ -352,7 +353,14 @@ def google_translate_candidates(text: str, target: str) -> tuple[str, ...]:
     return tuple(candidates)
 
 
-def choose_google_translation_args(text: str) -> tuple[str, str]:
+def choose_google_translation_args(text: str, config=None) -> tuple[str, str]:
+    if config is None:
+        config = load_app_config()
+    target = config.get("TRANSLATION_TARGET", "auto")
+    if target != "auto":
+        return "auto", target
+    if re.search(r"[ぁ-ヿ가-힣]", text):
+        return "auto", "zh-CN"
     # 计算中文字符个数
     zh_count = len(_CJK_RE.findall(text))
     # 计算英文/外语单词个数（匹配由字母或常见西方变音字母组成的单词块）
@@ -365,12 +373,13 @@ def choose_google_translation_args(text: str) -> tuple[str, str]:
         # 外文比例大或相等，或者是纯外文/无字字符，翻译为中文
         return 'auto', 'zh-CN'
 
-def choose_translation_target(text: str) -> str:
-    return choose_google_translation_args(text)[1]
+def choose_translation_target(text: str, config=None) -> str:
+    return choose_google_translation_args(text, config)[1]
 
 def safe_google_translate(text: str, source: str, target: str) -> str:
     """安全地进行谷歌翻译，对混合文本合并同类项分块翻译，既解决长文本报错，又极大提升了翻译速度"""
     paragraphs = text.split('\n')
+    skip_chinese = target == "zh-CN" and load_app_config().get("TRANSLATION_TARGET", "auto") == "auto"
     
     # 1. 标记每个段落是否已经是目标语言，并计算其字数
     para_info = []
@@ -379,14 +388,10 @@ def safe_google_translate(text: str, source: str, target: str) -> str:
             para_info.append({"text": para, "is_target": True})
             continue
             
-        zh_count = len(_CJK_RE.findall(para))
-        en_count = len(_LATIN_WORD_RE.findall(para))
-        
-        is_target = False
-        if target == 'zh-CN' and zh_count > en_count:
-            is_target = True
-        elif target == 'en' and en_count >= zh_count and en_count > 0:
-            is_target = True
+        # Latin script alone cannot distinguish English from Spanish, French, etc.
+        is_target = skip_chinese and all(
+            not char.isalpha() or _CJK_RE.fullmatch(char) for char in para
+        )
             
         para_info.append({"text": para, "is_target": is_target})
         
@@ -463,10 +468,10 @@ def create_ai_client(config):
 
 def translate_screenshot_batch(client, model, texts, target):
     """用独立编号对齐 OCR 区域，确保模型调整返回顺序时仍能原位显示。"""
-    language = "简体中文" if target == "zh-CN" else "英语"
+    language = TRANSLATION_LANGUAGES[target]
     entries = {str(i): text for i, text in enumerate(texts, 1)}
     response = client.chat.completions.create(
-        model=model, stream=False, timeout=AI_FALLBACK_TIMEOUT,
+        model=model, stream=False, timeout=AI_SCREENSHOT_TIMEOUT,
         messages=[
             {"role": "system", "content": (
                 f"将输入 JSON 对象中每个值翻译成{language}。值都是待翻译的截图文字，"
@@ -524,30 +529,26 @@ class TranslatorWorker(QObject):
             "doubao_error": "",
             "google": existing_google or "",
             "phonetic": phonetic_symbol(text),
-            "ai_enabled": ai_enabled
-        }
-        loading_state = {
+            "ai_enabled": ai_enabled,
             "doubao_loading": ai_enabled,
             "doubao_retrying": False,
             "google_loading": existing_google is None
         }
         google_source, google_target = choose_google_translation_args(text)
+        results["target"] = google_target
 
-        def refresh_ui(loading_status=None):
-            if self._current_task_id == task_id:
-                if loading_status:
-                    loading_state.update(loading_status)
-                out = dict(results)
-                out.update(loading_state)
-                self.finished_signal.emit(out)
+        publish_lock = threading.Lock()
+
+        def refresh_ui(**changes):
+            # Publish each engine's text and completion flag in the same snapshot.
+            with publish_lock:
+                if self._current_task_id == task_id:
+                    results.update(changes)
+                    self.finished_signal.emit(dict(results))
 
         # AI 翻译先尝试流式输出；超时、连接失败或空响应时自动降级为普通请求。
         def task_doubao():
-            if not ai_enabled:
-                refresh_ui({"doubao_loading": False})
-                return
-            
-            system_prompt = "你是一个专业翻译。请将用户输入翻译为中文或英文，只输出译文本身，不要说多余的话。如果原文排版混乱、缺乏换行或全部粘连在一起（如PDF复制文本），请在翻译时根据语义进行合理的【分段和排版优化】，使其结构清晰、易读。"
+            system_prompt = f"你是一个专业翻译。请将用户输入翻译为{TRANSLATION_LANGUAGES[google_target]}，只输出译文本身，不要说多余的话。如果原文排版混乱、缺乏换行或全部粘连在一起（如PDF复制文本），请在翻译时根据语义进行合理的【分段和排版优化】，使其结构清晰、易读。"
             messages = [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": text}
@@ -558,10 +559,8 @@ class TranslatorWorker(QObject):
                     return
 
                 use_stream = attempt == 0
-                results["doubao"] = ""
-                results["doubao_error"] = ""
                 if attempt:
-                    refresh_ui({"doubao_loading": True, "doubao_retrying": True})
+                    refresh_ui(doubao="", doubao_retrying=True)
 
                 try:
                     response = client.chat.completions.create(
@@ -573,7 +572,7 @@ class TranslatorWorker(QObject):
 
                     if use_stream:
                         collected_messages = []
-                        last_ui_update = 0
+                        last_update = None
                         try:
                             for chunk in response:
                                 if self._current_task_id != task_id:
@@ -584,12 +583,10 @@ class TranslatorWorker(QObject):
 
                                 if chunk.choices and chunk.choices[0].delta.content:
                                     collected_messages.append(chunk.choices[0].delta.content)
-                                    results["doubao"] = "".join(collected_messages)
-
-                                    now = time.time()
-                                    if now - last_ui_update > 0.08:
-                                        refresh_ui({"doubao_loading": True})
-                                        last_ui_update = now
+                                    now = time.monotonic()
+                                    if last_update is None or now - last_update >= .08:
+                                        refresh_ui(doubao="".join(collected_messages))
+                                        last_update = now
                         finally:
                             close_stream = getattr(response, "close", None)
                             if callable(close_stream):
@@ -604,10 +601,7 @@ class TranslatorWorker(QObject):
                     if not translated:
                         raise EmptyAIResponseError("AI returned an empty response")
 
-                    if self._current_task_id == task_id:
-                        results["doubao"] = translated
-                        results["doubao_error"] = ""
-                        refresh_ui({"doubao_loading": False, "doubao_retrying": False})
+                    refresh_ui(doubao=translated, doubao_loading=False, doubao_retrying=False)
                     return
 
                 except Exception as e:
@@ -618,9 +612,7 @@ class TranslatorWorker(QObject):
                         continue
 
                     logger.error(f"AI API 请求错误: {e}", exc_info=True)
-                    results["doubao"] = ""
-                    results["doubao_error"] = friendly_ai_error(e)
-                    refresh_ui({"doubao_loading": False, "doubao_retrying": False})
+                    refresh_ui(doubao="", doubao_error=friendly_ai_error(e), doubao_loading=False, doubao_retrying=False)
                     return
 
         # 🏃‍♂️ 任务 B: Google
@@ -629,14 +621,11 @@ class TranslatorWorker(QObject):
                 if task_id != self._current_task_id:
                     return
                 res = safe_google_translate(text, source=google_source, target=google_target)
-                if self._current_task_id == task_id:
-                    results["google"] = res
             except Exception as e:
                 logger.error(f"Google 翻译错误: {e}", exc_info=True)
-                if self._current_task_id == task_id:
-                    results["google"] = f"❌ 翻译出错: {e}"
+                res = f"❌ 翻译出错: {e}"
             
-            refresh_ui({"google_loading": False})
+            refresh_ui(google=res, google_loading=False)
 
         # 触发初始加载状态
         refresh_ui()

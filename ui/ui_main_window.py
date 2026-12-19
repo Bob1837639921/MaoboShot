@@ -1,3 +1,5 @@
+import math
+
 from PySide6.QtWidgets import (
     QAbstractScrollArea,
     QFrame,
@@ -10,9 +12,11 @@ from PySide6.QtWidgets import (
     QTextEdit,
     QVBoxLayout,
 )
-from PySide6.QtCore import QEasingCurve, QPropertyAnimation, Qt, QSize
-from PySide6.QtGui import QColor, QFont, QFontDatabase, QIcon, QPainter, QPalette, QPixmap
-from core.config import load_app_config
+from PySide6.QtCore import QEasingCurve, QEvent, QPropertyAnimation, Qt, QSize, QPointF, QRectF, QTimer
+from PySide6.QtGui import QPen, QPainterPath
+from PySide6.QtGui import QGradient, QLinearGradient, QColor, QFont, QFontDatabase, QIcon, QPainter, QPalette, QPixmap
+from ui.corners import surface as paint_surface, WINDOW, PANEL
+from ui.loading import draw_runner
 from ui.theme import normalize_theme, theme_palette
 
 
@@ -37,6 +41,254 @@ def _tool_icon(button, glyph, label, color):
     pixmap.setDevicePixelRatio(2)
     button.setIcon(QIcon(pixmap))
     button.setIconSize(QSize(20, 20))
+
+
+def _snip_icon(color):
+    pixmap = QPixmap(60, 60)
+    pixmap.fill(Qt.transparent)
+    pixmap.setDevicePixelRatio(3)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.Antialiasing)
+    painter.setPen(QPen(QColor(color), 1.25, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+    painter.translate(10, 10)
+    corner = QPainterPath(QPointF(-7, -3))
+    corner.lineTo(-7, -5)
+    corner.quadTo(-7, -7, -5, -7)
+    corner.lineTo(-3, -7)
+    for _ in range(4):
+        painter.drawPath(corner)
+        painter.rotate(90)
+    painter.drawEllipse(QPointF(0, 0), 3, 3)
+    painter.end()
+    return QIcon(pixmap)
+
+
+class HeaderHint(QLabel):
+    """One non-interactive label, anchored below the hovered header tool."""
+
+    def __init__(self, parent, *buttons):
+        super().__init__(parent)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.setAlignment(Qt.AlignCenter)
+        self.hide()
+        self.anchor = None
+        self.delay = QTimer(self, singleShot=True, interval=260)
+        self.delay.timeout.connect(self._reveal)
+        for button in buttons:
+            button.installEventFilter(self)
+
+    def eventFilter(self, button, event):
+        kind = event.type()
+        if kind == QEvent.ToolTip:
+            return True
+        if kind == QEvent.Enter and button.isEnabled():
+            self.hide()
+            self.anchor = button
+            self.delay.start()
+        elif button is self.anchor and kind in (QEvent.Leave, QEvent.Hide, QEvent.MouseButtonPress):
+            self.delay.stop()
+            self.anchor = None
+            self.hide()
+        return False
+
+    def _reveal(self):
+        button = self.anchor
+        if button is None or not button.isVisible() or not button.isEnabled():
+            return
+        self.setText(button.toolTip())
+        self.adjustSize()
+        center = button.mapTo(self.parentWidget(), button.rect().center())
+        x = min(center.x() - self.width() // 2, self.parentWidget().width() - self.width() - 8)
+        self.move(max(8, x), center.y() + button.height() // 2 + 6)
+        self.raise_()
+        self.show()
+
+
+class TranslateButton(QPushButton):
+    def __init__(self):
+        super().__init__("翻译")
+        self.busy = False
+        self.phase = 0
+        self.timer = QTimer(self, interval=40)
+        self.timer.timeout.connect(self._tick)
+
+    def set_busy(self, busy):
+        if self.busy == busy:
+            return
+        self.busy = busy
+        self.phase = 0
+        self.setText("翻译中" if busy else "翻译")
+        if busy and self.isVisible():
+            self.timer.start()
+        else:
+            self.timer.stop()
+        self.update()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self.busy:
+            self.timer.start()
+
+    def hideEvent(self, event):
+        self.timer.stop()
+        super().hideEvent(event)
+
+    def _tick(self):
+        self.phase = (self.phase + 1) % 30
+        self.update()
+
+    def paintEvent(self, event):
+        if not self.busy:
+            return super().paintEvent(event)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        draw_runner(p, QRectF(self.rect()).adjusted(2, 3, -2, -3), Qt.white)
+        p.end()
+
+
+class ResultLabel(QLabel):
+    """Use the translate button's animation clock until this engine returns text."""
+
+    def __init__(self, button):
+        super().__init__()
+        self.button = button
+        self.waiting = False
+        self.accent = QColor()
+        button.timer.timeout.connect(self._advance)
+
+    def _advance(self):
+        if self.waiting and self.isVisible():
+            self.update()
+
+    def set_result(self, html, *, waiting=False, retrying=False):
+        if waiting != self.waiting:
+            self.waiting = waiting
+            self.setMinimumHeight(22 if waiting else 0)
+            self.update()
+        self.setAccessibleDescription(("正在重试" if retrying else "翻译中") if waiting else "")
+        self.setText(html)
+
+    def paintEvent(self, event):
+        if not self.waiting:
+            return super().paintEvent(event)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(Qt.NoPen)
+        p.setBrush(self.accent)
+        for i in range(3):
+            progress = (self.button.phase - 4 * i) % 30
+            lift = math.sin(math.pi * progress / 12) ** 2 if progress < 12 else 0
+            p.setOpacity(.4 + .55 * lift)
+            p.drawEllipse(QPointF(4 + 10 * i, self.height() / 2 + 1 - 4 * lift), 2.6, 2.6)
+        p.end()
+
+
+class SpeechButton(QPushButton):
+    labels = {"preparing": "准备中", "connecting": "连接中", "synthesizing": "合成中",
+              "playing": "朗读中", "error": "出错了"}
+
+    def __init__(self, *, compact=False):
+        super().__init__("朗读原文")
+        self.compact = compact
+        self.phase = 0
+        self.status = "reset"
+        self.timer = QTimer(self)
+        self.timer.setInterval(50)
+        self.timer.timeout.connect(self._tick)
+        self.setFixedHeight(28 if compact else 32)
+        self.setIconSize(QSize(18, 18))
+        self.setFixedWidth(78 if compact else 112)
+
+    def set_theme(self, colors):
+        self.colors = colors
+        self.setStyleSheet(f"background: transparent; border: none; padding: 0 8px;"
+                           f"color: {colors['text']}; font-size: 13px; font-weight: 500;")
+        self.set_status(self.status)
+
+    def set_status(self, status):
+        self.status = status
+        active = status != "reset"
+        if self.compact:
+            # Playback draws a full-width waveform, status and stop control.
+            self.setFixedWidth(112 if active else 78)
+        accent = self.colors["ai_accent"]
+        paint_surface(self, self.colors["active"] if active else None, 16,
+                      hover=self.colors["settings_hover"], focus=accent)
+        self.setToolTip("点击停止朗读" if active else self.text())
+        self.setAccessibleName("停止朗读" if active else "")
+        if active:
+            self.setText(self.labels[status])
+        if active and self.isVisible():
+            self.timer.start()
+        else:
+            self.timer.stop()
+        if not active:
+            self._speaker_icon()
+
+    def setText(self, text):
+        if self.status == "reset":
+            self.setToolTip(text)
+            text = text.split(" · ", 1)[0]
+        super().setText(text)
+
+    def hideEvent(self, event):
+        self.timer.stop()
+        super().hideEvent(event)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self.status != "reset":
+            self.timer.start()
+
+    def _tick(self):
+        self.phase = (self.phase + 1) % 24
+        self.update()
+
+    def _speaker_icon(self):
+        icon = QPixmap(54, 54)
+        icon.fill(Qt.transparent)
+        p = QPainter(icon)
+        p.scale(3, 3)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(QPen(QColor(self.colors["muted"]), 1.55, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        path = QPainterPath(QPointF(2, 6.4))
+        for x, y in ((5, 6.4), (9, 3), (9, 15), (5, 11.6), (2, 11.6)):
+            path.lineTo(x, y)
+        path.closeSubpath()
+        path.moveTo(12, 6.4)
+        path.quadTo(14, 9, 12, 11.6)
+        path.moveTo(14.6, 4.2)
+        path.quadTo(18.2, 9, 14.6, 13.8)
+        p.drawPath(path)
+        p.end()
+        icon.setDevicePixelRatio(3)
+        self.setIcon(QIcon(icon))
+
+    def paintEvent(self, event):
+        if self.status == "reset":
+            return super().paintEvent(event)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.translate((self.width() - 112) / 2, self.height() / 2)
+        ink = QColor(self.colors["ai_accent"])
+        p.setPen(QPen(ink, 2, Qt.SolidLine, Qt.RoundCap))
+        phase = self.phase * math.tau / 24
+        if self.status == "playing":
+            for i, amplitude in enumerate((3, 6, 8, 5, 3)):
+                h = 1.2 + (amplitude - 1.2) * (.65 + .35 * math.sin(phase * 2 - i * 1.4))
+                p.drawLine(QPointF(12 + i*3.5, -h), QPointF(12 + i*3.5, h))
+        else:
+            draw_runner(p, QRectF(1, -10, 34, 20), ink)
+        p.setPen(QColor(self.colors["text"]))
+        p.drawText(QRectF(31, -15, 45, 30), Qt.AlignCenter, self.text())
+        p.setPen(Qt.NoPen)
+        p.setBrush(ink)
+        p.setOpacity(.28)
+        p.drawRect(QRectF(81, -7, 1, 14))
+        p.setOpacity(1)
+        p.setBrush(QColor(self.colors["danger"]) if self.underMouse() else ink)
+        p.drawRoundedRect(QRectF(91, -5, 10, 10), 2.5, 2.5)
+        p.end()
 
 
 class Ui_FloatingWindow:
@@ -92,7 +344,11 @@ class Ui_FloatingWindow:
             window.close_btn.clicked.connect(QApplication.quit)
 
         window.snip_btn = QPushButton()
-        window.snip_btn.setFixedHeight(30)
+        window.snip_btn.setObjectName("headerToolButton")
+        window.snip_btn.setFixedSize(28, 28)
+        window.snip_btn.setIconSize(QSize(20, 20))
+        window.snip_btn.setAccessibleName("截图翻译")
+        window.snip_btn.setToolTip("截图翻译")
         window.snip_btn.setCursor(Qt.PointingHandCursor)
         window.snip_btn.clicked.connect(window.start_snipping)
         window.snip_btn.setEnabled(hasattr(window, "snipper"))
@@ -119,7 +375,7 @@ class Ui_FloatingWindow:
         window.mode_label = QLabel("自动识别语言")
         window.mode_label.setObjectName("modeLabel")
 
-        window.translate_btn = QPushButton("翻译")
+        window.translate_btn = TranslateButton()
         window.translate_btn.setObjectName("translateButton")
         window.translate_btn.setFixedSize(96, 34)
         window.translate_btn.setCursor(Qt.PointingHandCursor)
@@ -210,7 +466,7 @@ class Ui_FloatingWindow:
             header.addStretch()
             header.addWidget(copy_button)
 
-            result_label = QLabel()
+            result_label = ResultLabel(window.translate_btn)
             result_label.setObjectName("resultText")
             result_label.setWordWrap(True)
             result_label.setTextFormat(Qt.RichText)
@@ -229,8 +485,11 @@ class Ui_FloatingWindow:
             def toggle(collapsed):
                 result_label.setHidden(collapsed)
                 fold.setText("展开" if collapsed else "收起")
-                window._fit_result_height()
-                window._layout_settle_timer.start()
+                if window.main_scroll.isHidden():
+                    return
+                # 同步收放结果区和外窗，避免旧窗口的剩余高度把上方控件挤下去。
+                window._layout_settle_timer.stop()
+                window._settle_window_layout()
 
             fold.toggled.connect(toggle)
             header.insertWidget(2, fold)
@@ -269,9 +528,8 @@ class Ui_FloatingWindow:
         window.scroll_layout.addWidget(window.google_card)
         window.main_scroll.setWidget(window.scroll_content)
 
-        window.play_btn = QPushButton("朗读原文")
+        window.play_btn = SpeechButton()
         window.play_btn.setObjectName("playButton")
-        window.play_btn.setFixedHeight(34)
         window.play_btn.setCursor(Qt.PointingHandCursor)
         window.play_btn.clicked.connect(window.play_audio)
 
@@ -283,6 +541,7 @@ class Ui_FloatingWindow:
         window.toolbar_layout.insertWidget(2, window.play_btn)
 
         window.container.setLayout(window.content_layout)
+        window.header_hint = HeaderHint(window.container, window.snip_btn, window.settings_btn)
         window.main_layout.addWidget(window.container)
         window.setLayout(window.main_layout)
 
@@ -315,7 +574,6 @@ def apply_window_theme(window, theme_name):
     google_accent = palette["google_accent"]
     danger = palette["danger"]
     shadow_button = palette["active"]
-    radius, control = palette["radius"], palette["control"]
     pad = palette["padding"]
     compact = theme_name == "raycast"
     minimal = theme_name == "apple"
@@ -325,11 +583,9 @@ def apply_window_theme(window, theme_name):
     window.scroll_layout.setSpacing(0 if minimal or compact else 10)
     window.input_edit.setFixedHeight({"fluent": 88, "apple": 92, "raycast": 68, "peach": 88}[theme_name])
     window.translate_btn.setFixedSize(96 if not compact else 84, 36 if not compact else 32)
-    window.play_btn.setMaximumWidth(215)
     window.brand_mark.setVisible(not minimal)
     window.brand_mark.setFixedSize(30 if peach else 26, 30 if peach else 26)
-    window.snip_btn.setText("截图   " + (load_app_config().get("HOTKEY_SNIP") or ""))
-    window.snip_btn.setToolTip("截图翻译")
+    window.snip_btn.setIcon(_snip_icon(muted))
     _tool_icon(window.settings_btn, "\ue713", "设置", muted)
     _tool_icon(window.close_btn, "\ue8bb", window.close_btn.toolTip(), muted)
     window.container.graphicsEffect().setColor(QColor(10, 16, 28, 125 if compact else 60))
@@ -348,54 +604,68 @@ def apply_window_theme(window, theme_name):
         "danger": danger,
     }
 
-    background = {
-        "fluent": "qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #E4F1FF,stop:0.54 #F0F5FC,stop:1 #E9E8FC)",
-        "peach": "qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #FFF2DF,stop:1 #FFE9EC)",
-    }.get(theme_name, window_bg)
+    background = window_bg
+    if theme_name in ("fluent", "peach"):
+        background = QLinearGradient(0, 0, 1, 1)
+        background.setCoordinateMode(QGradient.ObjectBoundingMode)
+        background.setColorAt(0, QColor("#FFF2DF" if peach else "#E4F1FF"))
+        if not peach:
+            background.setColorAt(.54, QColor("#F0F5FC"))
+        background.setColorAt(1, QColor("#FFE9EC" if peach else "#E9E8FC"))
+    paint_surface(window.container, background, WINDOW, border)
+    paint_surface(window.brand_mark, primary, 11)
+    paint_surface(window.ocr_panel, surface, PANEL, border)
+    for button in window.container.findChildren(QPushButton):
+        if button in (window.translate_btn, window.ai_retry_btn, window.ocr_retry_btn):
+            paint_surface(button, primary, hover=primary_hover, pressed=primary_pressed)
+        else:
+            paint_surface(button, None, hover=shadow_button, focus=primary)
     window.container.setStyleSheet(f"""
-        QFrame#container {{ background: {background}; border: 1px solid {border}; border-radius: {radius}px; }}
+        QFrame#container {{ background: transparent; border: 1px solid transparent; }}
         QLabel {{ background: transparent; border: none; color: {text}; }}
         QPushButton {{ font-family: 'Segoe UI', 'Microsoft YaHei UI'; }}
         QToolTip {{ background: {surface}; color: {text}; border: 1px solid {border}; padding: 5px; }}
     """)
     window.brand_mark.setStyleSheet(
-        f"color: white; background: {primary}; border-radius: {15 if peach else 7}px;"
+        f"color: white; background: transparent;"
         "font: bold 16px 'Segoe UI';"
     )
     window.title_label.setStyleSheet(
         f"color: {text}; font-family: 'Segoe UI'; font-size: {18 if minimal else 16}px; font-weight: 700;"
     )
     window.status_label.setStyleSheet(f"color: {muted}; font-size: 12px;")
+    window.header_hint.setStyleSheet(
+        f"background: {text}; color: {surface}; border-radius: 8px; padding: 5px 10px; font-size: 12px;"
+    )
     tool_style = f"""
-        QPushButton {{ border: 0; color: {muted}; background: transparent; border-radius: {min(control, 13)}px;
+        QPushButton {{ border: 0; color: {muted}; background: transparent;
                        padding: 0 5px; font-size: 12px; }}
-        QPushButton:hover {{ background: {shadow_button}; color: {text}; }}
-        QPushButton:focus {{ border: 1px solid {primary}; }}
+        QPushButton:hover {{ background: transparent; color: {text}; }}
+        QPushButton:focus {{ border: 1px solid transparent; }}
     """
-    for button in (window.settings_btn, window.close_btn, window.snip_btn, window.play_btn):
+    window.play_btn.set_theme(palette)
+    for button in (window.settings_btn, window.close_btn, window.snip_btn):
         button.setStyleSheet(tool_style)
-    window.snip_btn.setStyleSheet(tool_style + f"QPushButton {{ background: {surface}; padding: 0 10px; }}")
     field = surface_subtle if minimal else surface
+    paint_surface(window.input_edit, field, PANEL, field if minimal else border, focus=primary)
     window.input_edit.setStyleSheet(f"""
-        QTextEdit {{ background: {field}; color: {text}; border: 1px solid {field if minimal else border};
-            border-radius: {control}px; font-family: 'Segoe UI', 'Microsoft YaHei UI';
+        QTextEdit {{ background: transparent; color: {text}; border: 1px solid transparent;
+            font-family: 'Segoe UI', 'Microsoft YaHei UI';
             font-size: {palette['size']}px; padding: {7 if compact else 10}px;
             selection-background-color: {primary}; selection-color: white; }}
-        QTextEdit:focus {{ border-color: {primary}; }}
+        QTextEdit:focus {{ border-color: transparent; }}
     """)
     field_palette = window.input_edit.palette()
     field_palette.setColor(QPalette.PlaceholderText, QColor(muted))
     window.input_edit.setPalette(field_palette)
     window.mode_label.setStyleSheet(f"color: {muted}; font-size: 12px;")
     window.translate_btn.setStyleSheet(f"""
-        QPushButton {{ background: {primary}; color: white; border: 0; border-radius: {control}px;
+        QPushButton {{ background: transparent; color: white; border: 0;
             font-size: 14px; font-weight: 600; }}
-        QPushButton:hover {{ background: {primary_hover}; }}
-        QPushButton:pressed {{ background: {primary_pressed}; }}
     """)
 
     window.ocr_panel.setStyleSheet(
-        f"QFrame#ocrPanel {{ background: {surface}; border: 1px solid {border}; border-radius: 8px; }}"
+        f"QFrame#ocrPanel {{ background: transparent; border: 1px solid transparent; }}"
     )
     window.ocr_status_dot.setStyleSheet(f"color: {primary}; font-size: 9px;")
     window.ocr_status_title.setStyleSheet(
@@ -413,10 +683,9 @@ def apply_window_theme(window, theme_name):
     window.ocr_retry_btn.setStyleSheet(
         f"""
         QPushButton#ocrRetryButton {{
-            background: {primary}; color: white; border: none; border-radius: 6px;
+            background: transparent; color: white; border: none;
             font-size: 11px; font-weight: 700;
         }}
-        QPushButton#ocrRetryButton:hover {{ background: {primary_hover}; }}
         """
     )
 
@@ -425,16 +694,19 @@ def apply_window_theme(window, theme_name):
         (window.google_card, window.google_title_lbl, window.google_result_lbl, window.google_copy_btn, google_accent),
     ):
         if minimal or compact:
+            paint_surface(card, None)
             frame = f"background: transparent; border: none; border-top: 1px solid {border};"
             margins = (2, 9, 2, 10) if compact else (1, 12, 1, 14)
         else:
             fill = surface if not peach or card is window.ai_card else "#FFF9EF"
-            frame = f"background: {fill}; border: 1px solid {border}; border-radius: {control + 3}px;"
+            paint_surface(card, fill, PANEL, border)
+            frame = "background: transparent; border: 1px solid transparent;"
             margins = (15, 8, 14, 14)
         card.setStyleSheet(f"QFrame#{card.objectName()} {{ {frame} }}")
         card.layout().setContentsMargins(*margins)
         card.layout().setSpacing(4 if compact else 6)
         title.setStyleSheet(f"color: {accent}; font-size: 13px; font-weight: 600;")
+        result.accent = QColor(accent)
         result.setStyleSheet(
             f"color: {text}; background: transparent; border: none; font-family: 'Segoe UI', 'Microsoft YaHei UI';"
             f"font-size: {palette['size'] + int(minimal and card is window.ai_card)}px;"
@@ -445,11 +717,9 @@ def apply_window_theme(window, theme_name):
     window.ai_retry_btn.setStyleSheet(
         f"""
         QPushButton#retryButton {{
-            background: {primary}; color: white; border: none;
-            border-radius: 5px; font-size: 11px; font-weight: 700;
+            background: transparent; color: white; border: none;
+            font-size: 11px; font-weight: 700;
         }}
-        QPushButton#retryButton:hover {{ background: {primary_hover}; }}
-        QPushButton#retryButton:pressed {{ background: {primary_pressed}; }}
         """
     )
 

@@ -12,7 +12,6 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
-    QMenu,
     QPushButton,
     QVBoxLayout,
     QWidget,
@@ -21,7 +20,9 @@ from PySide6.QtWidgets import (
 from core.config import load_app_config, logger, save_app_config
 from core.pet_pack import get_pet_pack
 from core.pet_state import resolve_translation_state
+from ui.corners import PANEL, RoundedMenu, surface
 from ui.theme import theme_palette
+from ui.lihua import paint_tabby
 
 
 PET_STATES = {
@@ -264,6 +265,9 @@ class PetSprite(QWidget):
         self._phase = 0
         self._user_scale = 1.0
         self._action = None
+        self.seated_tabby = False
+        self.pose_seconds = 0.
+        self.book_open = self.read_seconds = 0.
         self._action_phase = 0
         self._source_frame_animations = {}
         self._frame_animations = {}
@@ -305,10 +309,18 @@ class PetSprite(QWidget):
         self._source_art = art
         self._motion = motion
         self._phase = 0
+        self.pose_seconds = 0.
+        self.book_open = self.read_seconds = 0.
         self._rebuild_scaled_assets()
         self.update()
 
-    def set_frame_animations(self, animations: dict):
+    def set_frame_animations(self, animations: dict, pose=None):
+        self.seated_tabby = (
+            pose == "seated-tabby-v2"
+            and len(animations.get("wave", {}).get("frames", [])) >= 3
+            and len(animations.get("lick_paw", {}).get("frames", [])) >= 5
+        )
+        self._timer.setInterval(self._pose_interval())
         self._source_frame_animations = animations
         self._frame_animations = _scale_frame_animations(
             self._source_frame_animations,
@@ -333,12 +345,15 @@ class PetSprite(QWidget):
 
     def set_state(self, state: str, motion: dict):
         next_state = state if state in PET_STATES else "idle"
+        if next_state == self._state and self._motion == motion:
+            return
         if next_state != self._state and self._action in self._frame_animations:
             self._finish_action()
         self._state = next_state
         self._motion = motion
         self._phase = 0
-        self._timer.setInterval(max(35, int(motion.get("interval_ms", 90))))
+        self.pose_seconds = 0.
+        self._timer.setInterval(self._pose_interval())
         if not self._paused and self.isVisible() and not self._timer.isActive():
             self._timer.start()
         self.update()
@@ -356,6 +371,11 @@ class PetSprite(QWidget):
         self.updateGeometry()
         self.update()
 
+    def _pose_interval(self):
+        if self.seated_tabby:
+            return 70 if self._state == "idle" else 40
+        return max(35, int(self._motion.get("interval_ms", 90)))
+
     def play_action(self, action: str):
         if action not in {"greet", "jump", "blink"} and action not in self._frame_animations:
             return
@@ -364,7 +384,9 @@ class PetSprite(QWidget):
         self._action = action
         self._action_phase = 0
         self._frame_index = 0
-        if action in self._frame_animations:
+        if self.seated_tabby and action in ("wave", "lick_paw"):
+            self._timer.setInterval(22)
+        elif action in self._frame_animations:
             self._timer.setInterval(self._frame_animations[action]["durations_ms"][0])
         else:
             self._timer.setInterval(45)
@@ -381,10 +403,26 @@ class PetSprite(QWidget):
         self._action = None
         self._action_phase = 0
         self._frame_index = 0
-        self._timer.setInterval(max(35, int(self._motion.get("interval_ms", 90))))
+        self._timer.setInterval(self._pose_interval())
 
     def _advance(self):
+        dt = self._timer.interval() / 1000
+        self.pose_seconds += dt
+        if self.seated_tabby:
+            if self._state == "translating" and not self._action:
+                self.read_seconds += dt
+                self.book_open = min(1., self.book_open + dt / .36)
+            else:
+                self.book_open = max(0., self.book_open - dt / .36)
+                if not self.book_open:
+                    self.read_seconds = 0.
         self._phase = (self._phase + 1) % 120
+        if self.seated_tabby and self._action in ("wave", "lick_paw"):
+            self._action_phase += 1
+            if self._action_phase >= 80:
+                self._finish_action()
+            self.update()
+            return
         if self._action in self._frame_animations:
             animation = self._frame_animations[self._action]
             self._frame_index += 1
@@ -412,6 +450,10 @@ class PetSprite(QWidget):
 
         painter = QPainter(self)
         painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        if self.seated_tabby and self._action not in ("running-left", "running-right"):
+            paint_tabby(painter, self)
+            painter.end()
+            return
 
         if (
             self._action in self._frame_animations
@@ -582,6 +624,9 @@ class DesktopPetWindow(QWidget):
         self._idle_action_timer = QTimer(self)
         self._idle_action_timer.setSingleShot(True)
         self._idle_action_timer.timeout.connect(self._play_idle_action)
+        self._reading_preview = QTimer(self)
+        self._reading_preview.setSingleShot(True)
+        self._reading_preview.timeout.connect(lambda: self.set_state("idle"))
 
         self._build_ui()
         self.reload_settings(initial=True)
@@ -689,7 +734,7 @@ class DesktopPetWindow(QWidget):
                     logger.warning("无法加载宠物动作帧: %s/%s", pack.pet_id, animation_name)
                     continue
                 frame_animations[animation_name] = dict(animation, frames=frames)
-            self.sprite.set_frame_animations(frame_animations)
+            self.sprite.set_frame_animations(frame_animations, pack.manifest.get("rig", {}).get("pose"))
             self.setWindowTitle(f"ManboShot · {pack.name}")
 
         self._apply_theme(config.get("THEME"))
@@ -720,13 +765,13 @@ class DesktopPetWindow(QWidget):
 
     def _apply_theme(self, theme_name):
         palette = theme_palette(theme_name)
+        surface(self.bubble, palette["surface"], PANEL, palette["border"])
+        for button in (self.copy_btn, self.speak_btn):
+            surface(button, palette["surface_subtle"], stroke=palette["border"], hover=palette["primary_hover"])
+        surface(self.open_btn, palette["primary"], hover=palette["primary_hover"])
         self.setStyleSheet(
             f"""
-            QFrame#petBubble {{
-                background-color: {palette['surface']};
-                border: 1px solid {palette['border']};
-                border-radius: {palette['radius']}px;
-            }}
+            QFrame#petBubble {{ background: transparent; border: 1px solid transparent; }}
             QLabel#petBubbleTitle {{
                 color: {palette['text']};
                 font-family: 'Segoe UI', 'Microsoft YaHei';
@@ -758,21 +803,14 @@ class DesktopPetWindow(QWidget):
             }}
             QPushButton#petBubbleClose:hover {{ color: {palette['danger']}; }}
             QPushButton#petBubbleAction {{
-                background-color: {palette['surface_subtle']};
-                color: {palette['text']};
-                border: 1px solid {palette['border']};
-                border-radius: {min(14, palette['control'])}px;
-                padding: 6px 12px;
+                background: transparent; color: {palette['text']};
+                border: 1px solid transparent; padding: 6px 12px;
             }}
             QPushButton#petBubblePrimary {{
-                background-color: {palette['primary']};
-                color: white;
-                border: none;
-                border-radius: {min(14, palette['control'])}px;
-                padding: 7px 13px;
-                font-weight: 600;
+                background: transparent; color: white; border: none;
+                padding: 7px 13px; font-weight: 600;
             }}
-            QPushButton:hover {{ background-color: {palette['primary_hover']}; color: white; }}
+            QPushButton#petBubbleAction:hover {{ color: white; }}
             """
         )
 
@@ -873,7 +911,7 @@ class DesktopPetWindow(QWidget):
         self._schedule_idle_action()
 
     def _show_context_menu(self, global_pos: QPoint):
-        menu = QMenu()
+        menu = RoundedMenu()
         open_action = QAction("打开翻译窗口", menu)
         open_action.triggered.connect(self.open_main_requested.emit)
         lick_paw_action = QAction("舔舔爪子", menu)
@@ -896,6 +934,9 @@ class DesktopPetWindow(QWidget):
         menu.addAction(open_action)
         menu.addAction(lick_paw_action)
         menu.addAction(wave_action)
+        if self.sprite.seated_tabby:
+            read_action = menu.addAction("读书翻页", self.preview_reading)
+            read_action.setEnabled(self._state == "idle")
         menu.addAction(blink_action)
         menu.addAction(jump_action)
         menu.addAction(hide_bubble_action)
@@ -903,6 +944,11 @@ class DesktopPetWindow(QWidget):
         menu.addAction(settings_action)
         menu.addAction(hide_action)
         menu.exec(global_pos)
+
+    def preview_reading(self):
+        if self._enabled and self._state == "idle" and self.sprite.seated_tabby:
+            self.set_state("translating")
+            self._reading_preview.start(6000)
 
     def disable_pet(self):
         config = load_app_config()
@@ -945,6 +991,9 @@ class DesktopPetWindow(QWidget):
         self._schedule_idle_action()
 
     def _apply_state_action(self):
+        if self.sprite.seated_tabby:
+            self._state_action = None
+            return
         action = STATE_ACTIONS.get(self._state)
         if action and self.sprite.has_action(action):
             self._state_action = action
@@ -959,6 +1008,8 @@ class DesktopPetWindow(QWidget):
         self.open_main_requested.emit()
 
     def set_state(self, state: str, message: str = ""):
+        # Any real activity takes precedence over the preview, even another translation.
+        self._reading_preview.stop()
         state = state if state in PET_STATES else "idle"
         self._state = state
         motion = self._pack.motion_for(state) if self._pack else {}
@@ -982,10 +1033,11 @@ class DesktopPetWindow(QWidget):
             return
         self.set_state("translating")
         if self._bubble_enabled and self._translation_bubble_allowed:
-            self.bubble_title.setText("ManboShot · 正在翻译")
-            self.bubble_status.setText("处理中")
+            self.bubble_title.setText("ManboShot · 思考中…")
+            self.bubble_status.clear()
             self.source_label.setText(self._elide(self._source_text, 110))
-            self.result_label.setText("正在等待翻译结果…")
+            self.result_label.clear()
+            self.result_label.hide()
             self.copy_btn.setEnabled(False)
             self.speak_btn.setEnabled(False)
             self.show_bubble(timeout_ms=0)
@@ -1003,14 +1055,11 @@ class DesktopPetWindow(QWidget):
         resolved = resolve_translation_state(results)
 
         if resolved.state == "translating":
-            self.set_state("translating")
-            if resolved.result_text and self._bubble_enabled and self._translation_bubble_allowed:
-                self._result_text = resolved.result_text
-                self.result_label.setText(self._elide(resolved.result_text, 260))
-                self.bubble_status.setText(resolved.engine_label)
-                self.show_bubble(timeout_ms=0)
+            if self._state != "translating":
+                self.set_state("translating")
             return
 
+        self.result_label.show()
         if resolved.state in {"success", "partial_error"}:
             state = resolved.state
             self.set_state(state)
@@ -1021,9 +1070,8 @@ class DesktopPetWindow(QWidget):
             self.result_label.setText(self._elide(resolved.result_text, 360))
             self.copy_btn.setEnabled(True)
             self.speak_btn.setEnabled(True)
-            if self._bubble_enabled and self._translation_bubble_allowed:
-                self.show_bubble(timeout_ms=14000)
-            QTimer.singleShot(1800, lambda: self.set_state("idle") if self._state == state else None)
+            self._finish_bubble(14000)
+            QTimer.singleShot(1800, self, lambda: self.set_state("idle") if self._state == state else None)
             return
 
         self.set_state("error")
@@ -1035,14 +1083,25 @@ class DesktopPetWindow(QWidget):
         self.result_label.setText(self._elide(error_text, 220))
         self.copy_btn.setEnabled(False)
         self.speak_btn.setEnabled(False)
-        if self._bubble_enabled and self._translation_bubble_allowed:
-            self.show_bubble(timeout_ms=10000)
+        self._finish_bubble(10000)
+
+    def _finish_bubble(self, timeout_ms):
+        # 用户收起气泡或打开完整结果后，后台回调只更新内容。
+        if self.bubble.isVisible() and self._translation_bubble_allowed:
+            self._layout_bubble()
+            self._bubble_timer.start(timeout_ms)
+
+    def _layout_bubble(self):
+        layout = self.bubble.layout()
+        layout.invalidate()
+        self.bubble.setFixedHeight(layout.totalHeightForWidth(self.bubble.width()))
+        self._reanchor()
 
     def show_bubble(self, timeout_ms=14000):
         if not self.can_show_bubble:
             return
         self.bubble.show()
-        self._reanchor()
+        self._layout_bubble()
         self.show()
         self.raise_()
         if timeout_ms:

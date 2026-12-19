@@ -9,12 +9,13 @@ import threading
 import time
 
 from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtWidgets import (QDialog, QHBoxLayout, QLabel, QProgressBar,
+from PySide6.QtWidgets import (QHBoxLayout, QLabel, QProgressBar,
                                QPushButton, QTextBrowser, QVBoxLayout)
 
 from core.config import load_app_config, logger, RESOURCE_DIR
 from core.updates import download, partial_path
 from core.version import VERSION
+from ui.corners import PANEL, ToolDialog, surface
 from ui.theme import effective_theme, theme_palette
 
 
@@ -61,7 +62,7 @@ def start_installer(path, managed, digest=None):
     subprocess.Popen(args, cwd=path.parent, close_fds=True)
 
 
-class UpdateDialog(QDialog):
+class UpdateDialog(ToolDialog):
     install_started = Signal()
     later = Signal()
     skipped = Signal(str)
@@ -84,24 +85,23 @@ class UpdateDialog(QDialog):
         self.poll.setInterval(100)
         self.poll.timeout.connect(self.tick)
         self.setMinimumWidth(470)
-        self.resize(490, 398)
+        self.resize(490, 438)
         palette = theme_palette(effective_theme(load_app_config()))
         self.setStyleSheet(f"""
-            QDialog {{background:{palette['window_bg']};}}
             QLabel {{color:{palette['muted']};font-size:13px;}}
             QLabel#title {{color:{palette['text']};font-size:21px;font-weight:700;}}
-            QTextBrowser {{border:1px solid {palette['border']};background:{palette['surface']};
-                color:{palette['text']};font-size:14px;border-radius:10px;padding:10px;}}
+            QTextBrowser {{border:1px solid transparent;background:transparent;
+                color:{palette['text']};font-size:14px;padding:10px;}}
             QProgressBar {{background:{palette['border']};border:none;border-radius:4px;}}
             QProgressBar::chunk {{background:{palette['primary']};border-radius:4px;}}
-            QPushButton {{padding:9px 18px;border-radius:7px;background:{palette['surface']};
+            QPushButton {{padding:9px 18px; background:transparent; border:none;
                 color:{palette['text']};font-size:13px;}}
-            QPushButton#primary {{background:{palette['primary']};color:white;font-weight:600;}}
-            QPushButton#primary:hover {{background:{palette['primary_hover']};}}
+            QPushButton#primary {{color:white;font-weight:600;}}
         """)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 22, 24, 22)
         layout.setSpacing(12)
+        self.add_header(layout, palette)
         self.title = QLabel(f"发现新版本  {update.version}")
         self.title.setObjectName("title")
         layout.addWidget(self.title)
@@ -109,6 +109,7 @@ class UpdateDialog(QDialog):
         self.refresh_details()
         layout.addWidget(self.details)
         notes = QTextBrowser()
+        surface(notes, palette["surface"], PANEL, palette["border"])
         import re
         body = re.sub(r"^#{1,6} +", "", update.notes.strip(), flags=re.MULTILINE)
         body = re.sub(r"^[-*] +", "• ", body, flags=re.MULTILINE)
@@ -141,6 +142,9 @@ class UpdateDialog(QDialog):
             button.setAutoDefault(False)
             row.addWidget(button)
         layout.addLayout(row)
+        for button in (self.skip, self.secondary):
+            surface(button, palette["surface"], stroke=palette["border"], hover=palette["active"])
+        surface(self.primary, palette["primary"], hover=palette["primary_hover"])
         self.secondary.clicked.connect(self.defer)
         self.primary.clicked.connect(self.begin)
 

@@ -6,6 +6,41 @@ from ui.desktop_pet import DesktopPetWindow
 
 
 class DesktopPetVisibilityTests(unittest.TestCase):
+    @patch("ui.desktop_pet.load_app_config", return_value={"PET_ENABLED": True})
+    def test_translation_updates_one_bubble_only_after_completion(self, _config):
+        from PySide6.QtWidgets import QApplication
+
+        app = QApplication.instance() or QApplication(["test", "-platform", "offscreen"])
+        pet = DesktopPetWindow()
+        self.addCleanup(pet.deleteLater)
+        self.addCleanup(pet.hide)
+        source = "A long selection. " * 10
+        with patch.object(pet, "show_bubble", wraps=pet.show_bubble) as show:
+            pet.begin_translation(source)
+            app.processEvents()
+            geometry = pet.geometry()
+            for chunk in ("", "第一段"):
+                pet.update_translation(dict(google="谷歌结果", doubao=chunk, doubao_loading=True), source)
+                app.processEvents()
+                self.assertIn("思考中", pet.bubble_title.text())
+                self.assertTrue(pet.result_label.isHidden())
+                self.assertEqual(pet.geometry(), geometry)
+
+            result = dict(google="谷歌结果", doubao="完整译文" * 60)
+            pet.update_translation(result, source)
+            app.processEvents()
+            show.assert_called_once()
+            label = pet.result_label
+            self.assertTrue(label.isVisible())
+            self.assertEqual(label.text(), result["doubao"])
+            self.assertGreaterEqual(label.height(), label.heightForWidth(label.width()))
+            self.assertTrue(pet._bubble_timer.isActive())
+
+            pet.begin_translation(source)
+            pet.hide_bubble()
+            pet.update_translation(result, source)
+            self.assertTrue(pet.bubble.isHidden())
+
     def test_hidden_pet_does_not_show_translation_bubble(self):
         pet = SimpleNamespace(
             can_show_bubble=False,

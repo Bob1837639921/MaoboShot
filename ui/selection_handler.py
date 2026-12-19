@@ -1,12 +1,12 @@
 import re
-import threading
+from html import escape, unescape
 from concurrent.futures import ThreadPoolExecutor
 from PySide6.QtCore import QObject, QTimer, Signal, Slot
+from PySide6.QtGui import QTextCursor
 from core.config import logger
 from core.translator import (
     choose_google_translation_args,
     google_translate_candidates,
-    google_translate_text,
 )
 
 from ui.theme import theme_palette
@@ -62,6 +62,8 @@ def build_highlight_candidates(
             "",
             source_text.strip(),
         )
+        if len(source_text.strip()) >= 2:
+            _add(1, source_text)
         if len(clean_src) >= 2:
             _add(1, clean_src)
 
@@ -77,20 +79,11 @@ def build_highlight_candidates(
     return tiers[0] + tiers[1] + tiers[2]
 
 
-def _common_prefix_len(a: str, b: str) -> int:
-    limit = min(len(a), len(b))
-    i = 0
-    while i < limit and a[i] == b[i]:
-        i += 1
-    return i
-
-
-def _common_suffix_len(a: str, b: str) -> int:
-    limit = min(len(a), len(b))
-    i = 0
-    while i < limit and a[len(a) - 1 - i] == b[len(b) - 1 - i]:
-        i += 1
-    return i
+def _matches(text, term):
+    # Latin terms may touch CJK characters. Keep punctuation in C++ and AT&T.
+    left = r"(?<![a-z0-9_])" if re.match("[a-z0-9_]", term, re.I) else ""
+    right = r"(?![a-z0-9_])" if re.search("[a-z0-9_]$", term, re.I) else ""
+    return list(re.finditer(left + re.escape(term) + right, text, re.I))
 
 
 def infer_aligned_target_span(
@@ -125,10 +118,11 @@ def infer_aligned_target_span(
     for term in search_terms:
         if not term:
             continue
-        idx = gg_line.find(term)
-        if idx != -1:
-            g_start = idx
-            g_end = idx + len(term)
+        hits = _matches(gg_line, term)
+        if len(hits) > 1:
+            return None
+        if hits:
+            g_start, g_end = hits[0].span()
             break
 
     if g_start == -1:
@@ -146,7 +140,7 @@ def infer_aligned_target_span(
         for anchor_len in range(min(len(g_prefix), 10), 0, -1):
             anchor = g_prefix[-anchor_len:]
             pos = tg_line.find(anchor)
-            if pos != -1:
+            if pos != -1 and tg_line.count(anchor) == 1:
                 t_start = pos + len(anchor)
                 break
         if t_start == -1:
@@ -160,7 +154,7 @@ def infer_aligned_target_span(
         for anchor_len in range(min(len(g_suffix), 10), 0, -1):
             anchor = g_suffix[:anchor_len]
             pos = tg_line.find(anchor, t_start)
-            if pos != -1:
+            if pos != -1 and tg_line.count(anchor) == 1:
                 t_end = pos
                 break
         if t_end == -1:
@@ -178,58 +172,48 @@ def infer_aligned_target_span(
     return span
 
 
-def _highlight_single_term(html: str, word: str, span_style: str) -> tuple[str, int]:
-    escaped_word = re.escape(word)
-    if not re.search(r"[一-鿿]", word):
-        pattern = re.compile(rf"(?<!<)(?<!&)\b{escaped_word}\b(?!>)(?![^<>]*>)", re.IGNORECASE)
-    else:
-        pattern = re.compile(rf"(?<!<)(?<!&){escaped_word}(?!>)(?![^<>]*>)")
-    return pattern.subn(f'<span style="{span_style}">\\g<0></span>', html)
-
-
 def highlight_html_with_candidates(
     html: str,
     candidates: list[str],
     span_style: str,
-    allow_multi_match: bool = False,
+    *,
+    occurrence=0,
+    source_count=1,
+    position=.5,
+    entire=False,
 ) -> tuple[str, bool]:
-    """在 HTML 文本中查找候选词并包裹高亮样式（不破坏 HTML 标签与属性）。"""
-    if not html or not candidates:
-        return html, False
-
-    if not allow_multi_match:
+    """Match visible text only, then wrap the corresponding runs in the original markup."""
+    parts = re.split(r"(<[^>]*>)", html)
+    plain = "".join(unescape(part) if i % 2 == 0 else "\n" if part == "<br>" else ""
+                    for i, part in enumerate(parts))
+    if entire:
+        start, end = 0, len(plain)
+    else:
         for word in candidates:
-            if not word:
+            hits = _matches(plain, word) if word else []
+            if not hits:
                 continue
-            try:
-                new_html, count = _highlight_single_term(html, word, span_style)
-                if count > 0:
-                    return new_html, True
-            except Exception as e:
-                logger.error(f"正则高亮失败: {e}")
-        return html, False
+            if len(hits) == source_count:
+                hit = hits[occurrence]
+            else:
+                hit = min(hits, key=lambda m: abs((m.start() + m.end()) / 2 - position * len(plain)))
+            start, end = hit.span()
+            break
+        else:
+            return html, False
 
-    working_html = html
-    any_hit = False
-    matched_substrings: list[str] = []
-
-    for idx, word in enumerate(candidates):
-        if not word:
+    offset = 0
+    for i, part in enumerate(parts):
+        if i % 2:
+            offset += int(part == "<br>")
             continue
-        if any(word in prev or prev in word for prev in matched_substrings):
-            continue
-        try:
-            new_html, count = _highlight_single_term(working_html, word, span_style)
-            if count > 0:
-                working_html = new_html
-                any_hit = True
-                matched_substrings.append(word)
-                if idx == 0:
-                    return working_html, True
-        except Exception as e:
-            logger.error(f"正则高亮失败: {e}")
-
-    return (working_html if any_hit else html), any_hit
+        text = unescape(part)
+        a, b = max(0, start - offset), min(len(text), end - offset)
+        if a < b:
+            parts[i] = (escape(text[:a]) + f'<span style="{span_style}">' +
+                        escape(text[a:b]) + "</span>" + escape(text[b:]))
+        offset += len(text)
+    return "".join(parts), bool(plain)
 
 
 class SelectionTranslationHelper(QObject):
@@ -258,48 +242,45 @@ class SelectionTranslationHelper(QObject):
     def handle_selection_changed(self):
         self._selection_generation += 1
         self._debounce_timer.stop()
-
-        if not getattr(self.window, '_last_results', None):
-            self._pending_selection = ""
+        self._pending_selection = ""
+        self.reset_results()
+        results = getattr(self.window, "_last_results", None)
+        if not results or self.window.minimal or self.window.main_scroll.isHidden():
             return
-
-        selected_text = self.window.input_edit.textCursor().selectedText().replace(" ", "\n").strip()
-
-        if not selected_text:
-            self._pending_selection = ""
-            self.reset_results()
+        cursor = self.window.input_edit.textCursor()
+        selected = cursor.selectedText().replace("\u2029", "\n").strip()
+        if not selected:
             return
-
-        if self._is_full_input_selected(selected_text):
-            self._pending_selection = ""
-            self._highlight_entire_results()
+        full = self.window.input_edit.toPlainText()
+        original = getattr(self.window, "_last_translated_text", "")
+        if full.strip() != original.replace("\r\n", "\n").replace("\r", "\n").strip():
             return
-
-        if len(selected_text) > 100:
-            self._pending_selection = ""
-            self.reset_results()
+        entire = self._is_full_input_selected(selected)
+        if not entire and len(selected) > 100:
             return
+        self._pending_selection = selected
+        self._entire = entire
+        self._target = results.get("target") or choose_google_translation_args(full)[1]
+        if not entire:
+            # QTextCursor offsets count UTF-16 units, including two for a non-BMP character.
+            prefix = self.window.input_edit.textCursor()
+            prefix.setPosition(0)
+            prefix.setPosition(cursor.selectionStart(), QTextCursor.KeepAnchor)
+            start = len(prefix.selectedText()) + len(cursor.selectedText()) - len(cursor.selectedText().lstrip())
+            hits = _matches(full, selected)
+            self._location = dict(
+                occurrence=next((i for i, m in enumerate(hits) if m.start() == start), 0),
+                source_count=len(hits),
+                position=(start + len(selected) / 2) / max(1, len(full)),
+            )
+        self.refresh()
+        if not entire and not results.get("ocr_only") and selected not in self._translation_cache:
+            self._debounce_timer.start()
 
-        if len(re.findall(r"[A-Za-z0-9_+-]+", selected_text)) == 1:
-            self._apply_candidates_to_labels(selected_text, ())
-
-        self._pending_selection = selected_text
-        self._debounce_timer.start()
-
-    def _highlight_entire_results(self):
-        span_style = self._span_style()
-        results = getattr(self.window, "_last_results", {}) or {}
-        for key, attr_base, attr_lbl in [
-            ("doubao", "_base_ai_html", "ai_result_lbl"),
-            ("google", "_base_google_html", "google_result_lbl"),
-        ]:
-            raw = (results.get(key, "") or "").strip()
-            html = getattr(self.window, attr_base, "")
-            if not raw or not html or raw.startswith("❌"):
-                continue
-            first_line = raw.splitlines()[0].strip()
-            highlighted_html, hit = highlight_html_with_candidates(html, [first_line], span_style)
-            getattr(self.window, attr_lbl).setText(highlighted_html if hit else html)
+    def refresh(self):
+        selected = self._pending_selection
+        if selected and not self.window.minimal:
+            self._apply_candidates_to_labels(selected, self._translation_cache.get(selected, ()))
 
     def cancel_pending(self):
         self._selection_generation += 1
@@ -314,32 +295,16 @@ class SelectionTranslationHelper(QObject):
             return
 
         generation = self._selection_generation
-        cached = self._translation_cache.get(selected_text)
-        if cached:
-            self._apply_translation_result(generation, selected_text, cached)
-            return
-
         result = getattr(self.window, "_last_results", {})
         if result.get("ocr_only"):
             return
+        config = None
         if not result.get("google_enabled", True):
             from core.config import load_app_config
-            _SELECTION_LOOKUP_EXECUTOR.submit(self._ai_selection, generation, selected_text, load_app_config())
-            return
+            config = load_app_config()
         _SELECTION_LOOKUP_EXECUTOR.submit(
-            self._translate_selection,
-            generation,
-            selected_text,
+            self._translate_selection, generation, selected_text, self._target, config
         )
-
-    def _ai_selection(self, generation, text, config):
-        from ui.screenshot_translation import translate_texts_batched
-        if generation != self._selection_generation:
-            return
-        _, target = choose_google_translation_args(text)
-        value = translate_texts_batched([text], target, ai_config=config).get(text)
-        if value and generation == self._selection_generation:
-            self.translation_ready.emit(generation, text, (value,))
 
     def reset_results(self):
         if hasattr(self.window, '_base_ai_html') and self.window._base_ai_html:
@@ -347,45 +312,18 @@ class SelectionTranslationHelper(QObject):
         if hasattr(self.window, '_base_google_html') and self.window._base_google_html:
             self.window.google_result_lbl.setText(self.window._base_google_html)
 
-    def _translate_selection(self, generation, selected_text):
+    def _translate_selection(self, generation, selected_text, target, config):
         try:
             if generation != self._selection_generation:
                 return
-            _, target = choose_google_translation_args(selected_text)
-
-            en_tokens = [
-                tok for tok in re.findall(r"[A-Za-z]{3,}", selected_text)
-                if tok.lower() not in {"the", "and", "for", "with", "from", "into", "that", "this"}
-            ]
-            # 对 2~5 个英文词组成的短语，并发请求整句候选与核心单词候选，将原本串行的 N 次网络往返压缩为 1 次并发往返
-            if 2 <= len(en_tokens) <= 5 and target == "zh-CN":
-                unique_tokens = list(dict.fromkeys(en_tokens))
-                with ThreadPoolExecutor(max_workers=min(4, 1 + len(unique_tokens))) as pool:
-                    phrase_future = pool.submit(google_translate_candidates, selected_text, target)
-                    token_futures = [
-                        pool.submit(google_translate_candidates, tok, target)
-                        for tok in unique_tokens
-                    ]
-                    candidates = list(phrase_future.result())
-                    for fut in token_futures:
-                        for sub_cand in fut.result()[:3]:
-                            if sub_cand not in candidates:
-                                candidates.append(sub_cand)
+            if config is not None:
+                from ui.screenshot_translation import translate_texts_batched
+                value = translate_texts_batched([selected_text], target, ai_config=config).get(selected_text)
+                candidates = (value,) if value else ()
             else:
-                candidates = list(google_translate_candidates(selected_text, target))
-
-            if generation != self._selection_generation:
-                return
-
-            if not candidates:
-                translated = google_translate_text(selected_text, target)
-                if translated:
-                    candidates.append(translated.strip())
-
-            if not candidates:
-                return
-
-            self.translation_ready.emit(generation, selected_text, tuple(candidates))
+                candidates = google_translate_candidates(selected_text, target)
+            if candidates and generation == self._selection_generation:
+                self.translation_ready.emit(generation, selected_text, tuple(candidates))
         except Exception as e:
             logger.error(f"选择高亮翻译出错: {e}")
 
@@ -393,49 +331,31 @@ class SelectionTranslationHelper(QObject):
         palette = theme_palette(getattr(self.window, "theme", "fluent"))
         bg_color = palette["primary"]
         text_color = "#ffffff"
-        return (
-            f"background-color: {bg_color}; color: {text_color}; "
-            "font-weight: bold; border-radius: 3px; padding: 1px 3px;"
-        )
+        return f"background-color: {bg_color}; color: {text_color};"
 
-    def _apply_candidates_to_labels(self, source_text: str, translated_candidates: tuple[str, ...]):
-        base_candidates = build_highlight_candidates(source_text, translated_candidates)
-        span_style = self._span_style()
-        is_multi_word = len(re.findall(r"[A-Za-z0-9_+-]+", source_text or "")) >= 2
-
-        results = getattr(self.window, "_last_results", {}) or {}
-        google_raw = (results.get("google", "") or "").strip()
-        ai_raw = (results.get("doubao", "") or "").strip()
-
-        # 利用 Google 译文中的命中位置作为锚点，推断 AI 译文中对应位置的完整词组（如 "清理"、"源精灵素材文件"）
-        aligned_ai_span = infer_aligned_target_span(
-            source_text,
-            base_candidates,
-            google_raw,
-            ai_raw,
-        )
-
-        for attr_base, attr_lbl, is_ai in [
-            ('_base_ai_html', 'ai_result_lbl', True),
-            ('_base_google_html', 'google_result_lbl', False),
-        ]:
-            if not hasattr(self.window, attr_base):
+    def _apply_candidates_to_labels(self, source_text, translated_candidates):
+        results = self.window._last_results
+        terms = [] if self._entire else build_highlight_candidates(source_text, translated_candidates)
+        google = results.get("google") or ""
+        ai = (results.get("doubao") or "").replace("**", "")
+        for key, raw, html, label in (
+            ("doubao", ai, self.window._base_ai_html, self.window.ai_result_lbl),
+            ("google", google, self.window._base_google_html, self.window.google_result_lbl),
+        ):
+            if not raw.strip() or raw.startswith("❌") or not html or results.get(key + "_error"):
                 continue
-            html = getattr(self.window, attr_base)
-            if not html:
-                continue
-
-            card_candidates = list(base_candidates)
-            if is_ai and aligned_ai_span and aligned_ai_span not in card_candidates:
-                card_candidates.insert(0, aligned_ai_span)
-
-            highlighted_html, highlighted = highlight_html_with_candidates(
-                html,
-                card_candidates,
-                span_style,
-                allow_multi_match=is_multi_word,
-            )
-            getattr(self.window, attr_lbl).setText(highlighted_html if highlighted else html)
+            # The last div contains the translation. Leave phonetics and the stream cursor alone.
+            prefix, sep, body = html.rpartition("<div>")
+            body, tail, rest = body.partition("<span ")
+            candidates = terms
+            if key == "doubao" and translated_candidates and google and not results.get("doubao_loading"):
+                aligned = infer_aligned_target_span(source_text, translated_candidates, google, ai)
+                if aligned and aligned not in terms:
+                    candidates = [*translated_candidates, aligned, *terms]
+            marked, hit = highlight_html_with_candidates(
+                body, candidates, self._span_style(), entire=self._entire,
+                **({} if self._entire else self._location))
+            label.setText(prefix + sep + marked + tail + rest if hit else html)
 
     @Slot(int, str, object)
     def _apply_translation_result(self, generation, source_text, target_candidates):

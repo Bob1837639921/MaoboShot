@@ -5,13 +5,14 @@ import time
 
 from PySide6.QtCore import QRect, Qt, QTimer
 from PySide6.QtGui import QCursor, QGuiApplication
-from PySide6.QtWidgets import QDialog, QLabel, QPushButton, QHBoxLayout, QVBoxLayout, QTextBrowser
+from PySide6.QtWidgets import QLabel, QPushButton, QHBoxLayout, QVBoxLayout, QTextBrowser
 
 from core.config import load_app_config, logger
 from core.ocr_engine import recognize_screenshot
 from core.ocr_regions import restore_layout
 from core.translator import choose_translation_target
 from ui.screenshot_translation import translate_texts_batched
+from ui.corners import PANEL, ToolDialog, surface
 from ui.theme import effective_theme, theme_palette
 from ui.snipping_widget import qimage_to_bgr_array
 
@@ -25,10 +26,10 @@ def _process_frame(result, image, cancel, previous, engine, config):
         if source and source != previous and not cancel.is_set():
             output = source
             if engine != "ocr":
-                config = config if engine == "ai" else None
+                target = choose_translation_target(source, config)
                 value = " ".join(source.splitlines())
-                output = translate_texts_batched([value], choose_translation_target(source),
-                                                 cancel_event=cancel, ai_config=config).get(value)
+                output = translate_texts_batched([value], target, cancel_event=cancel,
+                                                 ai_config=config if engine == "ai" else None).get(value)
                 if not output:
                     source, output = "", "翻译失败，暂停后继续可重试"
         elif not source:
@@ -38,7 +39,7 @@ def _process_frame(result, image, cancel, previous, engine, config):
     result.set_result((cancel, source, output))
 
 
-class LiveTranslation(QDialog):
+class LiveTranslation(ToolDialog):
     def __init__(self, screen=None, rect=None):
         super().__init__(None, Qt.Tool | Qt.WindowStaysOnTopHint | Qt.WindowCloseButtonHint)
         self.setAttribute(Qt.WA_QuitOnClose, False)
@@ -69,32 +70,33 @@ class LiveTranslation(QDialog):
         self.button.setObjectName("liveAction")
         layout = QVBoxLayout(self)
         layout.setContentsMargins(14, 12, 14, 12)
+        palette = theme_palette(effective_theme(self.config))
+        self.add_header(layout, palette)
+        surface(self.output, palette["surface"], PANEL, palette["border"])
+        surface(self.copy, palette["surface"], hover=palette["active"])
+        surface(self.button, palette["primary"], hover=palette["primary_hover"])
         layout.addWidget(self.output, 1)
         actions = QHBoxLayout()
         actions.addWidget(self.status, 1)
         actions.addWidget(self.copy)
         actions.addWidget(self.button)
         layout.addLayout(actions)
-        palette = theme_palette(effective_theme(self.config))
         size = self.config.get("FONT_SIZE") or 17
         self.setStyleSheet(f"""
-            QDialog {{ background: {palette['window_bg']}; }}
-            QTextBrowser {{ color: {palette['text']}; background: {palette['surface']};
-                border: 1px solid {palette['border']}; border-radius: 8px; padding: 8px;
-                font-size: {size}px; }}
+            QTextBrowser {{ color: {palette['text']}; background: transparent;
+                border: 1px solid transparent; padding: 8px; font-size: {size}px; }}
             QLabel {{ color: {palette['muted']}; font-size: 12px; }}
-            QPushButton {{ background: {palette['surface']}; color: {palette['primary']};
-                padding: 7px 16px; border-radius: 6px; }}
+            QPushButton {{ background: transparent; border: none; color: {palette['primary']};
+                padding: 7px 16px; }}
             QPushButton:disabled {{ color: {palette['muted']}; }}
-            QPushButton#liveAction {{ background: {palette['primary']}; color: white; }}
-            QPushButton#liveAction:hover {{ background: {palette['primary_hover']}; }}
+            QPushButton#liveAction {{ color: white; }}
         """)
         self.setWindowOpacity(self.config.get("WINDOW_OPACITY", 100)/100)
-        self.resize(470, 168)
+        self.resize(470, 206)
         if screen:
             area = screen.availableGeometry()
             target = rect.translated(screen.geometry().topLeft())
-            for y in (area.bottom() - 215, area.top() + 50):
+            for y in (area.bottom() - 253, area.top() + 50):
                 self.move(area.center().x() - 235, y)
                 if not target.intersects(self.geometry().adjusted(-12, -45, 12, 12)):
                     break

@@ -10,7 +10,7 @@ from utils.desktop import (
     elevate_privileges,
     release_single_instance_mutex,
 )
-from core.tts_engine import cleanup_tts_processes, cleanup_stale_tts_temp_files
+from core.tts_engine import cleanup_tts_processes, cleanup_stale_tts_temp_files, warmup_tts
 from core.ocr_engine import warmup_ocr_background
 from ui.main_window import FloatingWindow
 
@@ -59,12 +59,28 @@ def main():
     # 实例化并初始化主窗口（托盘与热键优先瞬时就绪，随后异步预热 OCR 与清理历史残留音频）
     try:
         window = FloatingWindow()
+        if "--preview-minimal" in sys.argv and window.minimal:
+            # Local layout sample only. Never read the clipboard or call a provider.
+            sample = "A good translation feels as though it were written in the reader’s own language."
+            window.input_edit.setPlainText(sample)
+            window.current_text_for_speech = sample
+            window.mini.begin()
+            window.update_translation({
+                "doubao": "好的翻译读起来自然流畅，仿佛作者原本就用你的母语写作。",
+                "google": "好的译文读起来，就像是用读者的母语写成的。",
+                "target": "zh-CN",
+            }, notify_pet=False)
+            window.handle_show_window()
+        if "--preview-pet" in sys.argv and window.pet.sprite.seated_tabby:
+            window.pet.sprite.play_action("wave")
+            QTimer.singleShot(2200, window.pet.preview_reading)
         if "--update-failed" in sys.argv:
             window.tray_icon.showMessage("更新未完成", "已重新启动原版本，请稍后重试。")
         if os.environ.get("MANBO_READY_EVENT"):
             QTimer.singleShot(1500, signal_update_ready)
         QTimer.singleShot(150, warmup_ocr_background)
         QTimer.singleShot(500, cleanup_stale_tts_temp_files)
+        QTimer.singleShot(900, warmup_tts)
         app.aboutToQuit.connect(lambda: logger.info("应用进入退出流程，PID=%d", os.getpid()))
         app.aboutToQuit.connect(window.shutdown)
         app.aboutToQuit.connect(cleanup_tts_processes)
@@ -74,9 +90,11 @@ def main():
         show_str = config.get("HOTKEY_SHOW", "Alt+Q")
         snip_str = config.get("HOTKEY_SNIP", "Alt+E")
         if sys.platform == "win32":
-            logger.info(f"ManboShot 助手已启动，隐藏在系统托盘。使用 {show_str} 唤醒，双击 Ctrl+C 划词，{snip_str} 截图。")
+            selection = {"double_copy": "双按 Ctrl+C", "shortcut": config["HOTKEY_SELECTION"],
+                         "off": "已关闭"}[config["SELECTION_MODE"]]
+            logger.info("ManboShot 助手已启动，唤醒 %s，划词 %s，截图 %s。", show_str, selection, snip_str)
         else:
-            window.handle_show_window(reset=True)
+            window.handle_show_window()
             logger.info("ManboShot 已启动，使用应用菜单或窗口内快捷键操作。")
         code = app.exec()
         logger.info("应用事件循环结束，PID=%d，退出码=%d", os.getpid(), code)
